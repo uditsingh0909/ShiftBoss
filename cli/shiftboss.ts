@@ -1,6 +1,11 @@
 #!/usr/bin/env bun
 // The CLI sessions use to write to ShiftBoss. Every command is one HTTP call to the local server.
-import { resolvePort } from '../shared/port';
+import { configPath, resolvePort } from '../shared/port';
+import pkg from '../package.json';
+import { layoutCmd } from './layout';
+import { worktreeCmd } from './worktree';
+import { eventsCmd, needJson, promptCmd, sessionJson, taskJson, Usage, waitCmd } from './script';
+import { runBySession } from './terminal';
 const PORT = resolvePort();
 const BASE = `http://127.0.0.1:${PORT}`;
 
@@ -99,7 +104,7 @@ Everything you can do in ShiftBoss, from the command line:
   did it on their behalf. Without it, the owner's decisions are refused.
 `;
 
-const BOOL = new Set(['as-owner', 'all', 'check', 'json', 'review', 'drop', 'hold', 'resume', 'open', 'from-now', 'dry-run', 'now', 'force', 'forget', 'help', 'nested', 'no-tui']);
+const BOOL = new Set(['as-owner', 'all', 'check', 'json', 'review', 'drop', 'hold', 'resume', 'open', 'from-now', 'dry-run', 'now', 'force', 'forget', 'help', 'nested', 'no-tui', 'yes', 'wait', 'screen', 'raw', 'focus', 'new-tab', 'new-workspace', 'on', 'off', 'toggle', 'default']);
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -121,6 +126,7 @@ function parse(argv: string[]) {
 let asOwner = false;
 let onBehalf = false; // --as-owner: a session doing what the owner asked; the feed names it
 let setupCall = false; // setup commands: the owner's only until setup is finished
+let heldCode = 0; // the exit code when the mode holds the action (a waiting command says EXIT.held)
 /** `owner`: the owner at their own keyboard (not a session), for the few commands that are theirs alone. */
 async function call(method: string, path: string, body?: unknown, owner = false) {
   let res: Response;
@@ -133,7 +139,7 @@ async function call(method: string, path: string, body?: unknown, owner = false)
     throw new Error(`ShiftBoss is not running on ${BASE}. Start it with: bun run start (in the shiftboss folder)`);
   }
   const data = await res.json().catch(() => ({}));
-  if (res.status === 202 && (data as any)?.held) { console.log((data as any).message); process.exit(0); }
+  if (res.status === 202 && (data as any)?.held) { console.log((data as any).message); process.exit(heldCode); }
   if (!res.ok) throw new Error((data as any).error ?? `HTTP ${res.status}`);
   return data as any;
 }
@@ -156,15 +162,34 @@ async function main() {
       process.exitCode = await terminalCommand(cmd, pos.slice(1), flags, call);
       return;
     }
+    case 'worktree': case 'worktrees':
+      // The owner's own shell acts as the owner; a Claude Code session needs --as-owner (and the owner's setting).
+      if (!runBySession(process.env)) asOwner = true;
+      process.exitCode = await worktreeCmd(call, pos.slice(1), flags); return;
+    case 'workspace': case 'tab': case 'pane':
+      if (!runBySession(process.env)) asOwner = true;
+      process.exitCode = await layoutCmd(call, cmd, pos.slice(1), flags); return;
+    case 'wait': process.exitCode = await waitCmd(call, sub, flags); return;
+    case 'prompt': process.exitCode = await promptCmd(call, sub, a1, flags, (c) => { heldCode = c; }); return;
+    case 'events': process.exitCode = await eventsCmd(BASE, flags); return;
+    case 'api': {
+      // The local API's routes that scripts use, as an OpenAPI document (also GET /api/schema).
+      if (sub !== 'schema') { console.error('usage: shiftboss api schema'); process.exitCode = 2; return; }
+      return console.log(JSON.stringify(await call('GET', '/api/schema'), null, 2));
+    }
+    case 'version': { const v = await call('GET', '/api/version').catch(() => null); return console.log(v?.version ?? pkg.version); }
+    case 'config': case 'completion': case 'completions': process.exitCode = await smallCommand(cmd, pos.slice(1), flags); return;
     case 'tasks': {
       const s = await call('GET', '/api/snapshot');
       const rows = s.tasks.filter((t: any) => (flags.stage ? t.stage === STAGE_N[flags.stage] : t.stage < 6) && (!flags.session || t.session === flags.session));
+      if (flags.json === 'true') return console.log(JSON.stringify(rows.map(taskJson), null, 2));
       for (const t of rows) console.log(`${t.id.padEnd(6)} ${STAGE_W[t.stage].padEnd(8)} ${t.prio} ${(t.session ?? 'unassigned').padEnd(28)} ${t.title}`);
       return console.log(`\n${rows.length} task${rows.length === 1 ? '' : 's'}`);
     }
     case 'needs': {
       const s = await call('GET', '/api/snapshot');
       const open = s.needs.filter((n: any) => !n.answer);
+      if (flags.json === 'true') return console.log(JSON.stringify(open.map(needJson), null, 2));
       for (const n of open) console.log(`${String(n.id).padEnd(5)} ${n.kind.padEnd(16)} ${(n.session ?? '').padEnd(24)} ${n.title}  [${n.answers.join(' | ')}]`);
       return console.log(open.length ? '' : 'Nothing waits on the owner.');
     }
@@ -202,9 +227,10 @@ async function main() {
     }
     case 'sessions': {
       const s = await call('GET', '/api/snapshot');
+      if (flags.json === 'true') return console.log(JSON.stringify(s.sessions.map((x: any) => sessionJson(x, s.tasks)), null, 2));
       for (const x of s.sessions) {
         const t = s.tasks.find((t: any) => t.session === x.name && t.stage >= 2 && t.stage <= 4);
-        console.log(`${x.name.padEnd(36)} ${x.status.padEnd(8)} ctx ${String(Math.round(x.contextPct)).padStart(3)}%  ${t ? t.id + ' ' + t.title : ''}`);
+        console.log(`${x.name.padEnd(36)} ${x.status.padEnd(8)} ctx ${String(Math.round(x.contextPct)).padStart(3)}%  ${x.terminal ? `[${x.terminal}] ` : ''}${t ? t.id + ' ' + t.title : ''}`);
       }
       return;
     }
@@ -402,7 +428,15 @@ could not reach: ${r.failed.join(', ')}` : ''}`);
       break;
     }
     case 'session': {
-      if (sub === 'prompt') { await call('POST', `/api/sessions/${encodeURIComponent(a1)}/prompt`, { text: a2 }); return console.log('sent to ' + a1); }
+      if (sub === 'prompt') { process.exitCode = await promptCmd(call, a1, a2, flags, (c) => { heldCode = c; }); return; }
+      if (sub === 'wait') { process.exitCode = await waitCmd(call, a1, flags); return; }
+      if (sub === 'get') {
+        const s = await call('GET', '/api/snapshot');
+        const x = s.sessions.find((x: any) => x.name === a1 || x.paneId === a1);
+        if (!x) throw new Error(`${a1} is not running in the terminal`);
+        const j = sessionJson(x, s.tasks);
+        return console.log(flags.json === 'true' ? JSON.stringify(j, null, 2) : Object.entries(j).map(([k, v]) => `${k.padEnd(13)} ${v && typeof v === 'object' ? (v as any).id + ' ' + (v as any).title : v ?? '-'}`).join('\n'));
+      }
       if (sub === 'tidy') { const r = await call('POST', '/api/herdr/tidy', {}); return console.log(`moved ${r.moved ?? 0}` + (r.failed?.length ? `; could not move: ${r.failed.join('; ')}` : '')); }
       if (sub === 'interrupt') { await call('POST', `/api/sessions/${encodeURIComponent(a1)}/interrupt`, {}); return console.log('interrupted ' + a1); }
       if (sub === 'screen') { const r = await call('GET', `/api/sessions/${encodeURIComponent(a1)}/screen`); return console.log(r.text); }
@@ -486,4 +520,31 @@ could not reach: ${r.failed.join(', ')}` : ''}`);
   if (cmd && cmd !== 'help') process.exitCode = 1;
 }
 
-main().catch((e) => { console.error('shiftboss: ' + e.message); process.exit(1); });
+main().catch((e) => { const usage = e instanceof Usage; console.error((usage ? '' : 'shiftboss: ') + e.message); process.exit(usage ? 2 : 1); });
+
+/** `shiftboss config check | path | default` and `shiftboss completion <shell>`: on this computer, no server needed. */
+async function smallCommand(cmd: string, pos: string[], flags: Record<string, string>): Promise<number> {
+  const { existsSync, readFileSync } = await import('node:fs');
+  if (cmd === 'completion' || cmd === 'completions') {
+    const { completionScript, SHELLS } = await import('./completion');
+    const sh = (pos[0] ?? '').toLowerCase().replace(/^pwsh$/, 'powershell');
+    if (!(SHELLS as readonly string[]).includes(sh)) { console.error(`usage: shiftboss completion <${SHELLS.join('|')}>\n  bash: eval "$(shiftboss completion bash)" in ~/.bashrc; zsh: the same in ~/.zshrc;\n  fish: shiftboss completion fish > ~/.config/fish/completions/shiftboss.fish;\n  PowerShell: shiftboss completion powershell | Out-String | Invoke-Expression in $PROFILE`); return 2; }
+    process.stdout.write(completionScript(sh as any));
+    return 0;
+  }
+  const file = configPath();
+  const text = existsSync(file) ? readFileSync(file, 'utf8') : null;
+  const { checkConfig, defaultConfig } = await import('../server/config');
+  if (pos[0] === 'path') { console.log(file); return 0; }
+  if (pos[0] === 'default') { console.log(JSON.stringify(defaultConfig(), null, 2)); return 0; }
+  if (pos[0] !== 'check') { console.error('usage: shiftboss config check | path | default'); return 2; }
+  const { prefixKnown } = await import('../server/terminal/tui/keys');
+  const { buildKeymap } = await import('../server/terminal/tui/keymap');
+  const r = checkConfig(text, { prefixKnown, keyProblems: (k) => buildKeymap(k).problems });
+  if (flags.json === 'true') { console.log(JSON.stringify({ file, exists: text !== null, ...r, ok: !r.errors.length }, null, 2)); return r.errors.length ? 1 : 0; }
+  if (text === null) { console.log(`${file} does not exist: every setting has its default (shiftboss config default shows them).`); return 0; }
+  for (const e of r.errors) console.log('error: ' + e);
+  for (const w of r.warnings) console.log('note: ' + w);
+  console.log(r.errors.length ? `${file}: ${r.errors.length} problem${r.errors.length === 1 ? '' : 's'}.` : `${file} is fine${r.warnings.length ? ' (see the notes)' : ''}.`);
+  return r.errors.length ? 1 : 0;
+}

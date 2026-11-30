@@ -285,6 +285,7 @@ export class Engine {
     return {
       name, paneId: a.pane_id, sessionId: sid, status, cwd: a.cwd, model: info?.model ?? model,
       ...(this.terminal.legacyPane?.(a.pane_id) ? { inHerdr: true } : {}),
+      ...(a.terminal ? { terminal: a.terminal } : {}),
       contextTokens: ctxTokens, contextWindow: window, contextPct,
       tokensToday: tokensSince(nowMs - startOfDay.getTime()), tokens5h: tokensSince(5 * 3600e3),
       lastActivity: st?.lastActivity ? new Date(st.lastActivity).toISOString() : null,

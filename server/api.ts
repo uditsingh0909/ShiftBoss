@@ -5,6 +5,9 @@ import { monitorSessionPrompt } from './monitors';
 import type { Engine } from './engine';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
+import pkg from '../package.json';
+import { API_SCHEMA } from './schema';
+import { diffEvents, eventFilter, eventView, type HeyEvent, outputMatcher, parseDuration, parseEventTypes, parseStatuses, waitForOutput, waitForStatus, WAIT_CHUNK_MAX_MS, type EventView } from './automation';
 import { join } from 'node:path';
 import { buildReport, type Audience } from './report';
 import { setupInfo } from './setup';
@@ -16,7 +19,7 @@ import { FOLLOW_IDLE_MIN } from './move';
 import { onboardingPrompt } from './onboarding';
 import { checkSpawn, checkSpawnMany, NAME_RE, NAME_RULE, SPAWN_MANY_CAP } from './fleet';
 import { isSessionId, listOutside } from './outside';
-import { createNamedDriver, listNamed, MAIN_TERMINAL, NAMED_RE, NAMED_RULE, PaneBlockedError, promptText, readFormAnswers, TerminalError, type TerminalDriver } from './terminal/driver';
+import { boxesOf, cleanPaneEnv, isSide, neighbourOf, paneProcesses, placeHints, treeFor, createNamedDriver, listNamed, MAIN_TERMINAL, NAMED_RE, NAMED_RULE, PaneBlockedError, promptText, readFormAnswers, TerminalError, type TerminalDriver } from './terminal/driver';
 import { createWorktree, findWorktree, listWorktrees, realGit, removeWorktree, samePath } from './worktree';
 import { SnapshotHub } from './stream';
 
@@ -91,6 +94,13 @@ export function makeApi(engine: Engine) {
    * workspace names its folder; a remove closes the worktree's workspaces first (refused while a pane there works or
    * waits, unless `force`) and never deletes the branch.
    */
+  /**
+   * Events a route says itself, not read from the snapshot (worktrees made, opened and removed through ShiftBoss):
+   * every open `GET /api/events` stream hears them.
+   */
+  const told = new Set<(e: HeyEvent) => void>();
+  const tell = (e: Omit<HeyEvent, 'at'>) => { const full = { ...e, at: new Date().toISOString() } as HeyEvent; for (const f of told) { try { f(full); } catch { /* that stream is gone */ } } };
+
   const worktreeRoute = async (verb: string | null, req: Request, url: URL): Promise<Response> => {
     const t = terminalFor(url.searchParams.get('terminal'));
     if (!t.layoutList || !t.spawnShell || !t.arrange) return fail("This needs ShiftBoss's own terminal, and this computer is set to another one.", 400);
@@ -121,6 +131,7 @@ export function makeApi(engine: Engine) {
         const p = await t.spawnShell({ label: '', cwd: r.path, newWorkspace: true, workspaceLabel: label(b.label, r.branch) });
         await show(p.pane_id);
         engine.pushFeed('you', `made the worktree ${r.branch} of ${r.repo}`);
+        tell({ type: 'worktree.created', path: r.path, branch: r.branch, repo: r.repo, workspace: p.workspace_id });
         return json({ ...r, ...p }, 201);
       }
       if (verb === 'open') {
@@ -130,6 +141,7 @@ export function makeApi(engine: Engine) {
         if (already) return json({ already_open: true, workspace_id: already, path: wt.path, branch: wt.branch });
         const p = await t.spawnShell({ label: '', cwd: wt.path, newWorkspace: true, workspaceLabel: label(b.label, wt.branch ?? '') });
         await show(p.pane_id);
+        tell({ type: 'worktree.opened', path: wt.path, branch: wt.branch ?? null, workspace: p.workspace_id });
         return json({ already_open: false, path: wt.path, branch: wt.branch, ...p }, 201);
       }
       if (verb === 'remove') {
@@ -140,6 +152,7 @@ export function makeApi(engine: Engine) {
         for (const w of spaces.filter((x) => x.folder && samePath(x.folder, path))) await t.arrange('workspace_close', { workspace: w.workspace_id, force });
         await removeWorktree(realGit, path, force);
         engine.pushFeed('you', `removed the worktree at ${path}${force ? ' (forced)' : ''}; its branch stays`);
+        tell({ type: 'worktree.removed', path, forced: force });
         return json({ ok: true, path });
       }
       return fail('Not found', 404);
@@ -147,6 +160,157 @@ export function makeApi(engine: Engine) {
       const code = (e as any)?.code;
       return json({ error: (e as Error).message.slice(0, 300), ...(code ? { code } : {}) }, code === 'dirty' || code === 'locked' || code === 'working' || code === 'blocked' || code === 'busy' ? 409 : 400);
     }
+  };
+
+  /** A session's state for the waits: its status, pane and last activity, or null when it is not running. */
+  const lookSession = (name: string) => {
+    const s = engine.sessions.find((x) => x.name === name);
+    return s ? { status: s.status, paneId: s.paneId, lastActivity: s.lastActivity } : null;
+  };
+
+  const layoutRoute = async (kind: 'workspaces' | 'tabs' | 'panes', id: string | null, verb: string | null, req: Request, url: URL): Promise<Response> => {
+    const t = terminalFor(url.searchParams.get('terminal'));
+    if (!t.arrange || !t.spawnShell || !t.layoutList) return fail("This needs ShiftBoss's own terminal, and this computer is set to another one.", 400);
+    if (id && id[0] !== kind[0]) return fail('Not found', 404);
+    const write = req.method !== 'GET';
+    if (actorOf(req) !== 'owner') return ownerOnly(write ? 'Arranging the terminal' : "Reading a terminal's text");
+    const reading = (kind === 'panes' && (verb === 'read' || verb === 'neighbour' || verb === 'process')) || (kind === 'tabs' && verb === 'layout');
+    if (!write && !reading) return fail('Use POST', 405);
+    if (write && reading) return fail('Use GET', 405);
+    const b: any = write ? await body<any>(req).catch(() => ({})) : {};
+    const label = (v: unknown) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim().slice(0, 80) : '');
+    const env = cleanPaneEnv(b.env, true);
+    if (typeof env === 'string') return fail(env);
+    const cwdOf = (v: unknown) => { const c = optStr(v, 400)?.trim(); return c && existsSync(c) && statSync(c).isDirectory() ? c : null; };
+    const showIf = async (pane: string) => { if (b.focus === true) await t.arrange!('show', { pane }).catch(() => {}); };
+    const hostErr = (e: unknown) => { const code = (e as any)?.code; return fail((e as Error).message.slice(0, 300), code === 'old_host' ? 409 : code === 'no_pane' || code === 'no_tab' || /^no (such )?(pane|tab|workspace)/.test((e as Error).message) ? 404 : e instanceof PaneBlockedError || code === 'blocked' || code === 'working' || code === 'busy' ? 409 : 400); };
+    try {
+      // New ones: a workspace (its first tab and shell), a tab in a workspace, a split of a pane.
+      if (!id && !verb && write) {
+        if (kind === 'panes') return fail('Split a pane: POST /api/terminal/panes/<id>/split', 400);
+        const cwd = b.cwd === undefined ? homedir() : cwdOf(b.cwd);
+        if (!cwd) return fail('That folder does not exist.');
+        const ws = kind === 'tabs' ? optStr(b.workspace, 20) : undefined;
+        if (kind === 'tabs' && ws && !/^w\d{1,6}$/.test(ws)) return fail('workspace is an id like w2');
+        const r = await t.spawnShell({ label: label(kind === 'tabs' ? b.label : b.tabLabel), cwd, ...(kind === 'workspaces' ? { newWorkspace: true, workspaceLabel: label(b.label) } : ws ? { workspace: ws } : {}), env });
+        await showIf(r.pane_id);
+        return json(r, 201);
+      }
+      if (!id) return fail('Not found', 404);
+      if (kind === 'panes' && verb === 'read') {
+        const lines = Math.max(1, Math.min(5000, Number(url.searchParams.get('lines')) || 80));
+        const text = url.searchParams.get('source') === 'screen' && t.screen ? await t.screen(id) : await t.read(id, lines);
+        return json({ pane: id, text });
+      }
+      if (kind === 'panes' && verb === 'split') {
+        const dir = b.direction === undefined ? 'right' : b.direction;
+        if (dir !== 'right' && dir !== 'down') return fail('direction is right or down');
+        const lay = await t.layoutList();
+        const at = lay.panes.find((x: any) => x.pane_id === id);
+        if (!at) return fail('no pane ' + id, 404);
+        const cwd = b.cwd === undefined ? (at.cwd_now || at.cwd) : cwdOf(b.cwd);
+        if (!cwd) return fail('That folder does not exist.');
+        const r = await t.spawnShell({ label: label(b.label), cwd, tab: at.tab_id, beside: id, dir, env });
+        await showIf(r.pane_id);
+        return json(r, 201);
+      }
+      if (verb === 'rename') {
+        const l = label(b.label);
+        if (kind === 'workspaces') await t.arrange('workspace_rename', { workspace: id, label: l });
+        else if (kind === 'tabs') await t.arrange('tab_rename', { tab: id, label: l });
+        else await t.arrange('rename', { pane: id, label: l });
+        return json({ ok: true, label: l });
+      }
+      if (verb === 'close') {
+        const force = b.force === true;
+        const r = kind === 'workspaces' ? await t.arrange('workspace_close', { workspace: id, force })
+          : kind === 'tabs' ? await t.arrange('tab_close', { tab: id, force })
+          : await t.arrange('close', { pane: id, force });
+        return json({ ok: true, closed: r?.closed ?? 1 });
+      }
+      if (verb === 'move') {
+        if (kind === 'panes') {
+          const tab = optStr(b.tab, 20);
+          if (tab && !/^t\d{1,6}$/.test(tab)) return fail('tab is an id like t3');
+          const ws = optStr(b.workspace, 20);
+          if (ws && !/^w\d{1,6}$/.test(ws)) return fail('workspace is an id like w2');
+          if (!tab && b.newTab !== true && b.newWorkspace !== true) return fail('Say where: tab, newTab or newWorkspace');
+          const r = await t.arrange('move', tab ? { pane: id, tab } : b.newWorkspace === true ? { pane: id, new_workspace: true, workspace_label: label(b.workspaceLabel), label: label(b.label) } : { pane: id, label: label(b.label), ...(ws ? { workspace: ws } : {}) });
+          return json({ ok: true, ...r });
+        }
+        const index = Number(b.index);
+        if (!Number.isInteger(index) || index < 0 || index > 999) return fail('index is a position from 0');
+        const r = await t.arrange(kind === 'tabs' ? 'tab_move' : 'workspace_move', kind === 'tabs' ? { tab: id, index } : { workspace: id, index });
+        return json({ ok: true, ...r });
+      }
+      // Stage 5: the tab's arrangement from a script. Read without a view (the boxes in a nominal area); a change goes
+      // through the host, and the open view takes it.
+      const tabOf = async (pane: string) => {
+        const lay = await t.layoutList!();
+        const at = lay.panes.find((x: any) => x.pane_id === pane);
+        if (!at) throw Object.assign(new Error('no pane ' + pane), { code: 'no_pane' });
+        const tab = lay.tabs.find((x: any) => x.tab_id === at.tab_id);
+        const ids = lay.panes.filter((x: any) => x.tab_id === at.tab_id).map((x: any) => x.pane_id);
+        return { at, tab, ids, tree: treeFor(tab?.arrangement?.tree, ids, placeHints(lay.panes)), zoom: (tab?.arrangement?.zoom as string | null) ?? null };
+      };
+      const side = (v: unknown) => (isSide(v) ? v : null);
+      if (kind === 'panes' && verb === 'neighbour') {
+        const s = side(url.searchParams.get('direction'));
+        if (!s) return fail('direction is left, right, up or down');
+        const { tree } = await tabOf(id);
+        return json({ pane: id, direction: s, neighbour: neighbourOf(tree, id, s) });
+      }
+      if (kind === 'panes' && verb === 'process') {
+        const { at } = await tabOf(id);
+        return json({ pane: id, ...paneProcesses(Number(at.pid)) });
+      }
+      if (kind === 'tabs' && verb === 'layout') {
+        const lay = await t.layoutList();
+        const tab = lay.tabs.find((x: any) => x.tab_id === id);
+        if (!tab) return fail('no tab ' + id, 404);
+        const ids = lay.panes.filter((x: any) => x.tab_id === id).map((x: any) => x.pane_id);
+        const tree = treeFor(tab.arrangement?.tree, ids, placeHints(lay.panes));
+        return json({ tab: id, zoomed: tab.arrangement?.zoom ?? null, manual: !!tab.arrangement?.tree, tree, boxes: boxesOf(tree) });
+      }
+      if (kind === 'panes' && verb === 'zoom') {
+        const mode = b.mode === undefined ? 'toggle' : b.mode;
+        if (mode !== 'on' && mode !== 'off' && mode !== 'toggle') return fail('mode is on, off or toggle');
+        return json({ ok: true, ...(await t.arrange('zoom', { pane: id, mode })) });
+      }
+      if (kind === 'panes' && verb === 'resize') {
+        const s = side(b.direction);
+        if (!s) return fail('direction is left, right, up or down');
+        const amount = b.amount === undefined ? undefined : Number(b.amount);
+        if (amount !== undefined && !(amount > 0 && amount <= 1)) return fail('amount is a share of the area: more than 0, at most 1 (0.05 is a twentieth)');
+        return json({ ok: true, ...(await t.arrange('layout_resize', { pane: id, side: s, ...(amount !== undefined ? { amount } : {}) })) });
+      }
+      if (kind === 'panes' && verb === 'swap') {
+        let other = optStr(b.with, 20) ?? null;
+        if (other && !/^p\d{1,6}$/.test(other)) return fail('with is a pane id like p3');
+        if (!other) {
+          const s = side(b.direction);
+          if (!s) return fail('Say which: with (a pane id) or direction (left, right, up, down)');
+          other = neighbourOf((await tabOf(id)).tree, id, s);
+          if (!other) return json({ ok: true, swapped: false, with: null });
+        }
+        const r = await t.arrange('swap', { pane: id, with: other });
+        return json({ ok: true, ...r, with: other });
+      }
+      if (kind === 'panes' && verb === 'clear') return json({ ok: true, ...(await t.arrange('clear', { pane: id })) });
+      if (verb === 'focus' && kind === 'panes') {
+        let target = id;
+        if (b.direction !== undefined) {
+          const s = side(b.direction);
+          if (!s) return fail('direction is left, right, up or down');
+          const n = neighbourOf((await tabOf(id)).tree, id, s);
+          if (!n) return json({ ok: true, focused: null });
+          target = n;
+        }
+        await t.arrange('show', { pane: target });
+        return json({ ok: true, focused: target });
+      }
+      return fail('Not found', 404);
+    } catch (e) { return hostErr(e); }
   };
 
   return async function handle(req: Request, url: URL): Promise<Response | null> {
@@ -439,6 +603,18 @@ export function makeApi(engine: Engine) {
         const size = cols && rows ? { cols, rows } : {};
         try { return done(json(await term.spawnShell({ label: optStr(b.name, 200) ?? '', cwd, tab, workspace, newWorkspace, ...size }))); }
         catch (e) { return json({ error: (e as Error).message.slice(0, 300) }, 502); }
+      }
+      if (p === '/api/schema' && req.method === 'GET') return json(API_SCHEMA);
+      if (p === '/api/version' && req.method === 'GET') return json({ version: pkg.version, supervised: process.env.SHIFTBOSS_SUPERVISED === '1' });
+      // ----- scripting the built-in terminal's layout: the owner's, like a plain terminal -----
+      if (p === '/api/terminal/layout' && req.method === 'GET') {
+        const t = terminalFor(url.searchParams.get('terminal'));
+        if (!t.layoutList) return fail("This needs ShiftBoss's own terminal, and this computer is set to another one.", 400);
+        return json(await t.layoutList());
+      }
+      {
+        const lm = p.match(/^\/api\/terminal\/(workspaces|tabs|panes)(?:\/([wtp]\d{1,6}))?(?:\/(rename|close|move|split|focus|read|zoom|resize|swap|clear|neighbour|process|layout))?$/);
+        if (lm) return done(await layoutRoute(lm[1] as 'workspaces' | 'tabs' | 'panes', lm[2] ?? null, lm[3] ?? null, req, url));
       }
       if (p === '/api/git/status' && req.method === 'GET') return json({ folders: await engine.gitWatch.ask(url.searchParams.getAll('folder')) });
       if (p === '/api/terminals' && req.method === 'GET') return json(listNamed(engine.cfg.dataDir));
@@ -794,6 +970,72 @@ export function makeApi(engine: Engine) {
       }
       if (p === '/api/chat/clear' && write) { store.clearChat(); return done(json({ ok: true })); }
 
+      // ----- scripting: waits and the typed event stream (server/automation.ts) -----
+      if (p === '/api/events' && req.method === 'GET') {
+        const types = parseEventTypes(url.searchParams.get('types'));
+        if (typeof types === 'string') return fail(types);
+        const keep = eventFilter(types, url.searchParams.get('session') || null);
+        let off: (() => void) | null = null, timer: ReturnType<typeof setTimeout> | null = null, ping: ReturnType<typeof setInterval> | null = null;
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(ctrl) {
+            const send = (o: unknown) => { try { ctrl.enqueue(enc.encode(JSON.stringify(o) + '\n')); } catch { stop(); } };
+            const stop = () => { off?.(); off = null; if (timer) clearTimeout(timer); if (ping) clearInterval(ping); };
+            let view: EventView | null = null;
+            const look = () => {
+              timer = null;
+              let next: EventView;
+              try { next = eventView(engine.snapshot()); } catch { return; }
+              for (const e of diffEvents(view, next, new Date().toISOString())) if (keep(e)) send(e);
+              view = next;
+            };
+            // The first line says what is there now, so a script knows where it starts from.
+            const first = engine.snapshot();
+            view = eventView(first);
+            send({ type: 'hello', at: new Date().toISOString(), version: pkg.version, sessions: first.sessions.map((x) => ({ session: x.name, pane: x.paneId, status: x.status })), needs: first.needs.filter((n) => !n.answer).map((n) => ({ need: n.id, kind: n.kind, title: n.title, session: n.session })) });
+            off = engine.onChange(() => { if (!timer) timer = setTimeout(look, 100); });
+            const heard = (e: HeyEvent) => { if (keep(e)) send(e); };
+            told.add(heard);
+            const offChange = off;
+            off = () => { offChange(); told.delete(heard); };
+            ping = setInterval(() => send({ type: 'ping', at: new Date().toISOString() }), 30_000);
+          },
+          cancel() { off?.(); off = null; if (timer) clearTimeout(timer); if (ping) clearInterval(ping); },
+        });
+        return new Response(stream, { headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-cache' } });
+      }
+      r = m(/^\/api\/sessions\/([^/]+)\/(wait|wait-output)$/);
+      if (r && req.method === 'GET') {
+        const name = decodeURIComponent(r[1]);
+        const q = url.searchParams;
+        const tmo = parseDuration(q.get('timeout'));
+        if (typeof tmo === 'string') return fail(tmo);
+        // One request waits at most a minute: the CLI asks again, pinned to the same pane, for longer waits.
+        const timeoutMs = Math.min(tmo ?? WAIT_CHUNK_MAX_MS, WAIT_CHUNK_MAX_MS);
+        const now = engine.sessions.find((x) => x.name === name);
+        const pin = q.get('pin') || now?.paneId;
+        if (r[2] === 'wait') {
+          const until = parseStatuses(q.get('until'));
+          if (typeof until === 'string') return fail(until);
+          if (!pin) return fail(name + ' is not running in the terminal runtime', 404);
+          const w = await waitForStatus({ look: () => lookSession(name), subscribe: (fn) => engine.onChange(fn) }, { pin, until, timeoutMs });
+          return json({ ...w, session: name, pane: pin, more: w.result === 'timeout' && (tmo === null || tmo > timeoutMs) });
+        }
+        // An output wait: a session by name, or any pane of ShiftBoss's terminal by its id (a plain terminal too).
+        const pane = pin ?? (/^p\d+$/.test(name) ? name : null);
+        if (!pane) return fail(name + ' is not running in the terminal runtime', 404);
+        const match = outputMatcher({ match: q.get('match') ?? undefined, regex: q.get('regex') ?? undefined });
+        if (typeof match === 'string') return fail(match);
+        const lines = Math.max(1, Math.min(5000, Number(q.get('lines')) || 80));
+        const screenOnly = q.get('source') === 'screen' && engine.terminal.screen;
+        const read = async () => {
+          if (now && lookSession(name)?.paneId !== pane) throw new Error('gone');
+          return screenOnly ? engine.terminal.screen!(pane) : engine.terminal.read(pane, lines);
+        };
+        const w = await waitForOutput(read, match, { timeoutMs });
+        return json({ ...w, session: now ? name : null, pane, more: w.result === 'timeout' && (tmo === null || tmo > timeoutMs) });
+      }
+
       // ----- sessions -----
       r = m(/^\/api\/sessions\/([^/]+)\/(prompt|focus|interrupt|screen|meta)$/);
       if (r) {
@@ -807,8 +1049,27 @@ export function makeApi(engine: Engine) {
           // A session prompting another: never a "!" shell command, which Claude Code runs with no permission prompt
           // (it would let one session run commands in another without the owner seeing a question).
           if (actorOf(req) !== 'owner' && promptText(text).trim().startsWith('!')) return fail('A shell command ("!") is never sent to another session. Ask it in words instead.', 403);
-          const g = await engine.act('prompt', { session: name, text }, { actor: actorOf(req), by: byOf(req, b), summary: `send a prompt to ${name}`, detail: text.slice(0, 1000) });
+          // --wait: the prompt and the wait are one request, pinned to this pane (server/automation.ts).
+          let waitFor: { until: string[]; timeoutMs: number | null } | null = null;
+          if (b.wait !== undefined && b.wait !== null && b.wait !== false) {
+            const until = parseStatuses(b.wait?.until);
+            if (typeof until === 'string') return fail(until);
+            const tmo = parseDuration(b.wait?.timeoutMs ?? b.wait?.timeout);
+            if (typeof tmo === 'string') return fail(tmo);
+            waitFor = { until, timeoutMs: tmo };
+          }
+          const before = lookSession(name);
+          let g;
+          try { g = await engine.act('prompt', { session: name, text }, { actor: actorOf(req), by: byOf(req, b), summary: `send a prompt to ${name}`, detail: text.slice(0, 1000) }); }
+          catch (e) { if (e instanceof PaneBlockedError || /permission prompt/.test((e as Error).message)) return fail(`${name} is waiting on a permission prompt or a question: answer it in Needs you`, 409); throw e; }
           if (g.status !== 'done') return done(gated(g, () => json({ ok: true })));
+          if (waitFor && before) {
+            engine.emit();
+            const chunk = Math.min(waitFor.timeoutMs ?? WAIT_CHUNK_MAX_MS, WAIT_CHUNK_MAX_MS);
+            const w = await waitForStatus({ look: () => lookSession(name), subscribe: (fn) => engine.onChange(fn) },
+              { pin: before.paneId, until: waitFor.until, timeoutMs: chunk, afterPrompt: { status: before.status, lastActivity: before.lastActivity } });
+            return done(json({ ok: true, wait: { ...w, session: name, pane: before.paneId, more: w.result === 'timeout' && (waitFor.timeoutMs === null || waitFor.timeoutMs > chunk) } }));
+          }
         }
         if (r[2] === 'focus') await engine.terminal.focus(session(name).paneId);
         // Esc on a permission prompt denies it. ShiftBoss never answers a permission prompt, so no interrupt then.
