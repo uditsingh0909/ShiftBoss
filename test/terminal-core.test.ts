@@ -673,7 +673,7 @@ describe('builtin pure helpers', () => {
   test('focus opens a window only where there is a desktop', () => {
     expect(windowCommands(['shiftboss', 'attach', 'p1'], 'linux', {})).toEqual([]);
     expect(windowCommands(['shiftboss', 'attach', 'p1'], 'linux', { DISPLAY: ':0' })[0]).toEqual(['x-terminal-emulator', '-e', 'shiftboss', 'attach', 'p1']);
-    expect(windowCommands(['/Applications/Hey Jason/shiftboss', 'attach', 'p1'], 'darwin', {})[0][2]).toContain(`'/Applications/Hey Jason/shiftboss' attach p1`);
+    expect(windowCommands(['/Applications/Shift Boss/shiftboss', 'attach', 'p1'], 'darwin', {})[0][2]).toContain(`'/Applications/Shift Boss/shiftboss' attach p1`);
     expect(windowCommands(['shiftboss.exe', 'attach', 'p1'], 'win32', {}).length).toBe(2);
   });
 
@@ -712,9 +712,9 @@ describe('builtin pure helpers', () => {
     expect(useLaunchd('win32', {})).toBe(false);
     const label = hostJobLabel(4242, 1_700_000_000_000);
     expect(label).toBe('dev.shiftboss.terminal-host.4242.1700000000000');
-    const plist = hostJobPlist({ label, argv: ['/Applications/Hey Jason/shiftboss', '__terminal-host', '/Users/sam/.shiftboss/terminal'], env: { PATH: '/usr/bin:/bin', HOME: '/Users/sam', ODD: 'a<b&"c"', XPC_SERVICE_NAME: 'x', GONE: undefined }, cwd: '/Users/sam/.shiftboss/terminal', log: '/Users/sam/.shiftboss/terminal/host.log', umask: 0o077 });
+    const plist = hostJobPlist({ label, argv: ['/Applications/Shift Boss/shiftboss', '__terminal-host', '/Users/sam/.shiftboss/terminal'], env: { PATH: '/usr/bin:/bin', HOME: '/Users/sam', ODD: 'a<b&"c"', XPC_SERVICE_NAME: 'x', GONE: undefined }, cwd: '/Users/sam/.shiftboss/terminal', log: '/Users/sam/.shiftboss/terminal/host.log', umask: 0o077 });
     expect(plist).toContain(`<key>Label</key>\n  <string>${label}</string>`);
-    expect(plist).toContain('<string>/Applications/Hey Jason/shiftboss</string>\n    <string>__terminal-host</string>');
+    expect(plist).toContain('<string>/Applications/Shift Boss/shiftboss</string>\n    <string>__terminal-host</string>');
     expect(plist).toContain('<key>RunAtLoad</key>\n  <true/>');
     expect(plist).toContain('<key>KeepAlive</key>\n  <false/>'); // one-shot: launchd never starts it again
     expect(plist).toContain('<key>AbandonProcessGroup</key>\n  <true/>'); // the panes outlive the job

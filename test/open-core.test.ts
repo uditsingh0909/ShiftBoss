@@ -18,6 +18,9 @@ const PAID_IMPORT = new RegExp(`(from|import)\\s*\\(?\\s*['"][^'"]*/(${PAID_MODU
 /** The paid product's cloud protocol and hosts. */
 const CLOUD_WORDS = /wss:\/\/|dl\.heyjason|device[- ]flow|machine token|call\.say|screen\.frame|screen\.watch|peer\.action|session\.turns|session\.watch/i;
 
+/** The paid product's name, also written apart or in other case ("Hey Jason", "HEYJASON"). */
+const NAME = /hey\s*jason/i;
+
 /** The one place the paid product may be named: the README section "What HeyJason adds", and its contents line. */
 function outsidePointer(file: string, text: string): string {
   if (file !== 'README.md') return text;
@@ -38,7 +41,7 @@ describe('open core: ShiftBoss carries no paid code', () => {
   });
 
   test('HeyJason is named only in the README section "What HeyJason adds"', () => {
-    const bad = files.filter((f) => /heyjason/i.test(outsidePointer(f, read(f))));
+    const bad = files.filter((f) => NAME.test(outsidePointer(f, read(f))));
     expect(bad).toEqual([]);
     expect(read('README.md')).toMatch(/^## What HeyJason adds\n/m);
     expect(read('README.md')).toContain('https://heyjason.dev');
@@ -49,7 +52,8 @@ describe('open core: ShiftBoss carries no paid code', () => {
     expect(PAID_IMPORT.test("import { x } from '../shared/leads'")).toBe(true);
     expect(PAID_IMPORT.test("import { x } from './stream';")).toBe(false);
     expect(CLOUD_WORDS.test("ws.send({ type: 'screen.frame' })")).toBe(true);
-    expect(/heyjason/i.test(outsidePointer('README.md', '# ShiftBoss\n\n## What HeyJason adds\n\nHeyJason.\n\n## How it works\n'))).toBe(false);
-    expect(/heyjason/i.test(outsidePointer('README.md', '## How it works\nSee HeyJason.\n'))).toBe(true);
+    expect(NAME.test(outsidePointer('README.md', '# ShiftBoss\n\n## What HeyJason adds\n\nHeyJason.\n\n## How it works\n'))).toBe(false);
+    expect(NAME.test(outsidePointer('README.md', '## How it works\nSee HeyJason.\n'))).toBe(true);
+    expect(['/Applications/Hey Jason/x', 'hey jason', 'HEYJASON', 'Hey\tJason'].every((t) => NAME.test(t))).toBe(true);
   });
 });
