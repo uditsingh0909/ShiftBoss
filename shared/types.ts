@@ -463,6 +463,8 @@ export interface Snapshot {
   terminalError: string | null;
   /** Updating the built-in terminal itself after an update (server/hostupdate.ts). */
   terminalUpdate?: TerminalUpdateStatus | null;
+  /** Git's word on the folders the full-screen view shows (server/gitstatus.ts), by folder. */
+  git?: Record<string, { branch: string | null; head: string | null; ahead: number | null; behind: number | null; changed: number; untracked: number }>;
   sessions: Session[];
   tasks: Task[];
   needs: Need[];

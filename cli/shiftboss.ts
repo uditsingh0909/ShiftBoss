@@ -31,6 +31,7 @@ const HELP = `shiftboss: tell ShiftBoss what happened
   shiftboss monitor report <id> ok|warn|bad|error "<one-line summary>" [--details TEXT] [--link URL]
   shiftboss status
   shiftboss terminal ls | stop | update [--now] | check | move [name...] [--all]   the built-in terminal (shiftboss terminal help)
+  shiftboss tui                                    every session full screen in this terminal (plain shiftboss too; shiftboss tui --help)
   shiftboss attach <name>                          look at and type into one session (Ctrl+\\ detaches)
   shiftboss instructions                        show the owner's way of working
   shiftboss instructions add "<rule>"            add one rule
@@ -98,7 +99,7 @@ Everything you can do in ShiftBoss, from the command line:
   did it on their behalf. Without it, the owner's decisions are refused.
 `;
 
-const BOOL = new Set(['as-owner', 'all', 'check', 'json', 'review', 'drop', 'hold', 'resume', 'open', 'from-now', 'dry-run', 'now', 'force', 'forget', 'help']);
+const BOOL = new Set(['as-owner', 'all', 'check', 'json', 'review', 'drop', 'hold', 'resume', 'open', 'from-now', 'dry-run', 'now', 'force', 'forget', 'help', 'nested', 'no-tui']);
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -145,6 +146,11 @@ async function main() {
   const STAGE_N: Record<string, number> = { inbox: 0, queued: 1, progress: 2, pr: 3, dev: 4, live: 5, told: 6 };
   const STAGE_W = ['inbox', 'queued', 'progress', 'pr', 'dev', 'live', 'told'];
   switch (cmd) {
+    case 'tui': {
+      // The view holds the terminal until it is left; exit here so nothing it opened keeps the process alive.
+      const { tuiCommand } = await import('./terminal');
+      process.exit(await tuiCommand(flags));
+    }
     case 'attach': case 'terminal': case 'terminals': {
       const { terminalCommand } = await import('./terminal');
       process.exitCode = await terminalCommand(cmd, pos.slice(1), flags, call);
@@ -470,6 +476,11 @@ could not reach: ${r.failed.join(', ')}` : ''}`);
       console.log(`\n${s.tasks.filter((t: any) => t.stage < 5).length} open tasks, ${s.needs.filter((n: any) => !n.answer).length} waiting on you`);
       return;
     }
+  }
+  // Plain `shiftboss` at a terminal opens the full-screen view; anywhere else (a script, a session) it prints help.
+  if (!cmd && process.stdin.isTTY && process.stdout.isTTY && !process.env.CLAUDECODE) {
+    const { tuiCommand } = await import('./terminal');
+    process.exit(await tuiCommand(flags));
   }
   console.log(HELP);
   if (cmd && cmd !== 'help') process.exitCode = 1;

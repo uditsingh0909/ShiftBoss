@@ -21,9 +21,10 @@ export const TERMINAL_HELP = `shiftboss terminal: ShiftBoss's built-in terminal
   shiftboss terminals [--json]             the main terminal and every named one: running?, panes kept
   shiftboss terminal check                 try it on this computer, step by step, in a throwaway folder
   shiftboss terminal speed                 how fast it is on this computer, in numbers (a 20-second self-test)
-  shiftboss terminal move [name...] [--all] [--dry-run]
+  shiftboss terminal move [name...] [--all] [--dry-run] [--no-tui]
                                            move sessions still running in herdr into it: same Claude session,
-                                           same folder; a busy session waits until it is idle
+                                           same folder; a busy session waits until it is idle. At a terminal it
+                                           then opens shiftboss tui on them (--no-tui: only print)
   shiftboss attach <name>                  look at and type into one session (Ctrl+\\ detaches)`;
 
 export const ATTACH_HELP = `shiftboss attach <session name or pane id> [--terminal <name>]
@@ -114,5 +115,50 @@ async function terminalMove(names: string[], flags: Record<string, string>, call
     if (x.result === 'moved') moved++; else if (x.result === 'waiting') waiting++; else failed++;
   }
   console.log(`\n${moved} moved, ${waiting} waiting, ${failed} failed.${waiting ? ' Run it again once they are idle.' : ''}`);
+  // One action ends on the sessions: at a terminal, with something moved, the full-screen view opens on them.
+  const { opensTuiAfterMove, openTuiIfTerminal } = await import('../server/terminal/driver');
+  if (opensTuiAfterMove({ moved, tty: !!process.stdin.isTTY && !!process.stdout.isTTY, noTui: flags['no-tui'] === 'true', dryRun: false })) {
+    console.log("\nOpening ShiftBoss's terminal on them (shiftboss tui)…");
+    const code = await openTuiIfTerminal();
+    process.exit(code || (failed ? 1 : 0));
+  }
   return failed ? 1 : 0;
+}
+
+export const TUI_HELP = `shiftboss tui [--terminal <name>]
+
+  ShiftBoss's terminal, full screen in this terminal. Plain shiftboss at a terminal opens it too. It opens straight
+  into a shell. --terminal <name> opens a named terminal instead (made when new): its own workspaces and tabs.
+  On the left: your workspaces (one per folder) and, under them, every Claude Code session. On top: the tabs of
+  the current workspace and a + for a new one. What you type goes to the focused pane. Everything keeps running
+  when you leave; shiftboss tui shows it again.
+
+  Right-click a pane, a tab or a workspace for its actions. Or Ctrl+b first, then:
+    c new tab   1-9 tab   n p next, previous tab   v split right   - split down   x close pane   z zoom
+    H J K L swap the pane with its neighbour
+    N new workspace   w pick a workspace   b fold the sidebar   ? all the keys   q leave
+  Ctrl+b twice sends Ctrl+b to the pane. "tuiPrefix": "ctrl+\\\\" in shiftboss.config.json (or
+  SHIFTBOSS_TUI_PREFIX) makes the key Ctrl+\\ instead, for use inside tmux.`;
+
+/** `shiftboss tui`: the full-screen view. Returns its exit code. */
+export async function tuiCommand(flags: Record<string, string>): Promise<number> {
+  if (flags.help === 'true') { console.log(TUI_HELP); return 0; }
+  // Opened inside another terminal manager's pane, its sidebar would be drawn around ShiftBoss's: two sidebars.
+  const { nestedIn } = await import('../server/move');
+  const nested = flags.nested === 'true' ? null : nestedIn(process.env);
+  if (nested) {
+    console.error(nested === 'shiftboss'
+      ? "This window is already inside ShiftBoss's terminal, so it is not opened again here. (shiftboss tui --nested opens it anyway.)"
+      : "This window is a pane of your other terminal app, so ShiftBoss's terminal would appear inside it, with two sidebars. Open a plain terminal window and run shiftboss tui there. (shiftboss tui --nested opens it here anyway.)");
+    return 1;
+  }
+  // The view shows ShiftBoss's own terminal: this computer must use it.
+  if (loadConfig().terminal === 'herdr') {
+    console.error('ShiftBoss\'s terminal opens right here in this window, but this computer is set to use herdr only ("terminal": "herdr" in shiftboss.config.json, or SHIFTBOSS_TERMINAL=herdr). Take that out and run shiftboss tui again.');
+    return 1;
+  }
+  const { tuiCmd, NAMED_RE, NAMED_RULE, MAIN_TERMINAL } = await import('../server/terminal/driver');
+  const name = flags.terminal && flags.terminal !== 'true' ? flags.terminal : null;
+  if (name && name !== MAIN_TERMINAL && !NAMED_RE.test(name)) { console.error(`A terminal's name is ${NAMED_RULE}.`); return 2; }
+  return tuiCmd(name);
 }

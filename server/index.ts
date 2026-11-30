@@ -99,5 +99,5 @@ console.log(`ShiftBoss on http://127.0.0.1:${server.port}`);
 if (process.env.SHIFTBOSS_OPEN === '1' && cfg.openBrowser !== false) {
   const url = `http://127.0.0.1:${server.port}/`;
   const cmd = process.platform === 'win32' ? ['cmd', '/c', 'start', '', url] : process.platform === 'darwin' ? ['open', url] : ['xdg-open', url];
-  try { Bun.spawn(cmd, { stdout: 'ignore', stderr: 'ignore' }).unref(); } catch { /* no browser on this machine: fine */ }
+  try { Bun.spawn(cmd, { stdout: 'ignore', stderr: 'ignore', windowsHide: true }).unref(); } catch { /* no browser on this machine: fine */ }
 }

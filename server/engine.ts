@@ -1,5 +1,7 @@
 // The engine polls the terminal, transcripts and status-line data, keeps the store in sync
 // (auto "needs you" items for blocked panes, dispatch), and builds the snapshot the UI streams.
+import { GitWatch } from './gitstatus';
+import { realGit } from './worktree';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { MONITOR_SESSION, resolveLead, type FormAnswer, type Need, type NeedPrompt, type PromptChoice, type WhyNot, type AgentStatus, type EnvVersion, type Limits, type MergedPr, type Monitor, type Replacement, type Session, type Snapshot, clockTime } from '../shared/types';
@@ -121,6 +123,8 @@ export class Engine {
   /** What the last tick listed: a light tick keeps herdr's sessions from it instead of asking herdr again. */
   private lastAgents: TerminalAgent[] = [];
 
+  /** Git's word on the folders the full-screen view shows (server/gitstatus.ts). */
+  gitWatch = new GitWatch(realGit);
   /** The optional Slack bot: posts alerts to the DM and channel the owner set up. Off until a token is connected. */
   slack: SlackNotifier;
   constructor(public cfg: Config, public store: Store, public terminal: TerminalDriver) {
@@ -1653,6 +1657,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
       owner: this.cfg.ownerName,
       update: this.updateStatus(),
       terminalUpdate: this.terminalUpdateStatus(),
+      ...(() => { const g = this.gitWatch.snapshot(); return Object.keys(g).length ? { git: g } : {}; })(),
       feed: this.feed.slice(0, 40),
       replacements: this.store.listReplacements(),
       actions: this.store.listActions(),

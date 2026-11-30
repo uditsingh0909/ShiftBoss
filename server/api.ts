@@ -4,6 +4,7 @@ import { MONITOR_DAYS, MONITOR_HOURS, MONITOR_SESSION, resolveLead, taskSessionN
 import { monitorSessionPrompt } from './monitors';
 import type { Engine } from './engine';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { buildReport, type Audience } from './report';
 import { setupInfo } from './setup';
@@ -15,7 +16,8 @@ import { FOLLOW_IDLE_MIN } from './move';
 import { onboardingPrompt } from './onboarding';
 import { checkSpawn, checkSpawnMany, NAME_RE, NAME_RULE, SPAWN_MANY_CAP } from './fleet';
 import { isSessionId, listOutside } from './outside';
-import { PaneBlockedError, promptText, readFormAnswers, TerminalError } from './terminal/driver';
+import { createNamedDriver, listNamed, MAIN_TERMINAL, NAMED_RE, NAMED_RULE, PaneBlockedError, promptText, readFormAnswers, TerminalError, type TerminalDriver } from './terminal/driver';
+import { createWorktree, findWorktree, listWorktrees, realGit, removeWorktree, samePath } from './worktree';
 import { SnapshotHub } from './stream';
 
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -64,6 +66,88 @@ export function makeApi(engine: Engine) {
   const gated = (r: Awaited<ReturnType<Engine['act']>>, ok: (result: any) => Response) =>
     r.status === 'done' ? ok(r.result)
       : json({ held: r.status, id: r.id, message: r.status === 'dry' ? `Dry run: recorded "${r.summary}", nothing was done` : `Waiting for the owner's approval in Needs you: ${r.summary}` }, 202);
+
+  /**
+   * The terminal a request names: the main one (no name, or "main"), else a named terminal's own host (stage 4,
+   * builtin/named.ts), made once per name. Throws on a name that is not one.
+   */
+  const named = new Map<string, TerminalDriver>();
+  const terminalFor = (name: unknown): TerminalDriver => {
+    if (name === undefined || name === null || name === '' || name === MAIN_TERMINAL) return engine.terminal;
+    if (typeof name !== 'string' || !NAMED_RE.test(name)) throw new Error(`A terminal's name is ${NAMED_RULE}`);
+    let d = named.get(name) ?? engine.terminal.namedDriver?.(name); // the engine's own when it has one: one connection per host
+    if (!d) d = createNamedDriver(engine.cfg, name);
+    named.set(name, d);
+    return d;
+  };
+
+  /**
+   * Git worktrees (stage 4, server/worktree.ts): list, create and open as a workspace, remove. Writes are the owner's
+   * (as the layout's). A workspace names its folder; a remove closes the worktree's workspaces first (refused while a
+   * pane there works or waits, unless `force`) and never deletes the branch.
+   */
+  /**
+   * Git worktrees (server/worktree.ts): list, create and open as a workspace, remove. Writes are the owner's. A
+   * workspace names its folder; a remove closes the worktree's workspaces first (refused while a pane there works or
+   * waits, unless `force`) and never deletes the branch.
+   */
+  const worktreeRoute = async (verb: string | null, req: Request, url: URL): Promise<Response> => {
+    const t = terminalFor(url.searchParams.get('terminal'));
+    if (!t.layoutList || !t.spawnShell || !t.arrange) return fail("This needs ShiftBoss's own terminal, and this computer is set to another one.", 400);
+    const write = req.method !== 'GET';
+    if (write && actorOf(req) !== 'owner') return ownerOnly('Worktrees');
+    if (!write && verb) return fail('Use POST', 405);
+    const b: any = write ? await body<any>(req).catch(() => ({})) : Object.fromEntries(url.searchParams);
+    const lay = await t.layoutList();
+    const spaces: { workspace_id: string; folder: string }[] = lay.workspaces;
+    // Where: a workspace (its folder), or a folder.
+    const ws = optStr(b.workspace, 20);
+    if (ws && !/^w\d{1,6}$/.test(ws)) return fail('workspace is an id like w2');
+    const cwd = ws ? spaces.find((w) => w.workspace_id === ws)?.folder : optStr(b.cwd, 400);
+    if (ws && !cwd) return fail('no workspace ' + ws, 404);
+    const openIn = (path: string) => spaces.find((w) => w.folder && samePath(w.folder, path))?.workspace_id ?? null;
+    const label = (v: unknown, dflt: string) => (typeof v === 'string' && v.trim() ? v.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim().slice(0, 80) : dflt);
+    const show = async (pane: string) => { if (b.focus === true || b.focus === 'true') await t.arrange!('show', { pane }).catch(() => {}); };
+    try {
+      if (!verb && !write) {
+        if (!cwd) return fail('Say which repository: cwd or workspace');
+        const r = await listWorktrees(realGit, cwd);
+        return json({ repo: r.repo, worktrees: r.worktrees.map((w) => ({ ...w, workspace: openIn(w.path) })) });
+      }
+      if (!verb) {
+        if (!cwd) return fail('Say which repository: cwd or workspace');
+        const branch = optStr(b.branch, 200), base = optStr(b.base, 200), path = optStr(b.path, 400);
+        const r = await createWorktree(realGit, { cwd, branch, base, path, worktreesDir: engine.cfg.worktreesDir ?? join(engine.cfg.dataDir, 'worktrees') });
+        const p = await t.spawnShell({ label: '', cwd: r.path, newWorkspace: true, workspaceLabel: label(b.label, r.branch) });
+        await show(p.pane_id);
+        engine.pushFeed('you', `made the worktree ${r.branch} of ${r.repo}`);
+        return json({ ...r, ...p }, 201);
+      }
+      if (verb === 'open') {
+        if (!cwd) return fail('Say which repository: cwd or workspace');
+        const { wt } = await findWorktree(realGit, cwd, { branch: optStr(b.branch, 200), path: optStr(b.path, 400) });
+        const already = openIn(wt.path);
+        if (already) return json({ already_open: true, workspace_id: already, path: wt.path, branch: wt.branch });
+        const p = await t.spawnShell({ label: '', cwd: wt.path, newWorkspace: true, workspaceLabel: label(b.label, wt.branch ?? '') });
+        await show(p.pane_id);
+        return json({ already_open: false, path: wt.path, branch: wt.branch, ...p }, 201);
+      }
+      if (verb === 'remove') {
+        const path = ws ? cwd! : optStr(b.path, 400);
+        if (!path) return fail('Say which worktree: workspace or path');
+        const force = b.force === true;
+        // Its workspaces close first, the host's own rule: a pane that works or waits is refused unless forced.
+        for (const w of spaces.filter((x) => x.folder && samePath(x.folder, path))) await t.arrange('workspace_close', { workspace: w.workspace_id, force });
+        await removeWorktree(realGit, path, force);
+        engine.pushFeed('you', `removed the worktree at ${path}${force ? ' (forced)' : ''}; its branch stays`);
+        return json({ ok: true, path });
+      }
+      return fail('Not found', 404);
+    } catch (e) {
+      const code = (e as any)?.code;
+      return json({ error: (e as Error).message.slice(0, 300), ...(code ? { code } : {}) }, code === 'dirty' || code === 'locked' || code === 'working' || code === 'blocked' || code === 'busy' ? 409 : 400);
+    }
+  };
 
   return async function handle(req: Request, url: URL): Promise<Response | null> {
     const p = url.pathname;
@@ -335,12 +419,40 @@ export function makeApi(engine: Engine) {
         const g = await engine.act('tidy', perTab ? { perTab } : {}, { actor: actorOf(req), by: byOf(req, b), summary: `regroup terminal tabs so ${perTab ?? 'the set number of'} sessions share each` });
         return done(gated(g, (res) => json(res ?? { ok: true })));
       }
+      if (p === '/api/terminal/shell' && write) {
+        // A plain terminal (the full-screen view's new tab, split and new workspace): the owner's own shell, nothing typed.
+        if (actorOf(req) !== 'owner') return ownerOnly('Opening a terminal');
+        const b = await body<any>(req);
+        const cwdIn = optStr(b.cwd, 400)?.trim();
+        const cwd = cwdIn && existsSync(cwdIn) && statSync(cwdIn).isDirectory() ? cwdIn : homedir();
+        const tab = optStr(b.tab, 40)?.trim() || undefined;
+        // Where it goes: a tab (a split), a workspace (a new tab in it), a new workspace; with none of them the
+        // workspace whose folder is `cwd`, made when there is none.
+        const workspace = optStr(b.workspace, 40)?.trim() || undefined;
+        const newWorkspace = b.newWorkspace === true;
+        // A named terminal (stage 4): its own host, started here when it is not running.
+        const term = terminalFor(b.terminal);
+        if (!term.spawnShell) return json({ error: "Plain terminals need ShiftBoss's own terminal, and this computer is set to another one." }, 400);
+        // The size the view will show it at, so the shell starts at that size and is not resized while it starts.
+        const dim = (v: unknown, lo: number, hi: number) => (Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi ? (v as number) : undefined);
+        const cols = dim(b.cols, 20, 500), rows = dim(b.rows, 5, 200);
+        const size = cols && rows ? { cols, rows } : {};
+        try { return done(json(await term.spawnShell({ label: optStr(b.name, 200) ?? '', cwd, tab, workspace, newWorkspace, ...size }))); }
+        catch (e) { return json({ error: (e as Error).message.slice(0, 300) }, 502); }
+      }
+      if (p === '/api/git/status' && req.method === 'GET') return json({ folders: await engine.gitWatch.ask(url.searchParams.getAll('folder')) });
+      if (p === '/api/terminals' && req.method === 'GET') return json(listNamed(engine.cfg.dataDir));
+      {
+        const wm = p.match(/^\/api\/worktrees(?:\/(open|remove))?$/);
+        if (wm) return done(await worktreeRoute(wm[1] ?? null, req, url));
+      }
       if (p === '/api/terminal/restore' && write) {
         // The full-screen view opening on a stopped terminal: bring the tabs of last time back (and resume their
         // sessions) before it opens a shell of its own. Answers how many panes come back; 0 when there is nothing
         // to bring back, the terminal already runs, or restoring is turned off.
         if (actorOf(req) !== 'owner') return ownerOnly('Bringing the terminal back');
-        try { return done(json({ panes: (await engine.terminal.restore?.()) ?? 0 })); }
+        const rb: any = await body<any>(req).catch(() => ({}));
+        try { return done(json({ panes: (await terminalFor(rb?.terminal).restore?.()) ?? 0 })); }
         catch (e) { return json({ error: (e as Error).message.slice(0, 300) }, 502); }
       }
       // ----- updating the terminal itself (server/hostupdate.ts) -----
