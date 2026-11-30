@@ -23,7 +23,7 @@ type Run = (args: string[], timeoutMs?: number) => Promise<{ ok: boolean; out: s
 
 async function exec(cmd: string[], cwd: string, timeoutMs = 30_000): Promise<{ ok: boolean; out: string }> {
   try {
-    const p = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    const p = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
     const t = setTimeout(() => p.kill(), timeoutMs);
     const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
     clearTimeout(t);

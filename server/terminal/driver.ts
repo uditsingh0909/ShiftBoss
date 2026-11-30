@@ -37,6 +37,26 @@ export { Screen as VtScreen } from './builtin/vt';
 export { boxesOf, isSide, neighbourOf, NOMINAL, placeHints, resizeBy, swapPanes, zoomAfter, RESIZE_STEP, treeFor, type Arrangement } from './builtin/arrangement';
 export { paneProcesses, parsePs, parseStat, type PaneProcesses } from './builtin/procinfo';
 export { HostConnection, hostNotice, pidAlive, readHostInfo } from './builtin/protocol';
+/** `shiftboss tui` (server/terminal/tui/): loaded only when asked for, so the server never loads the emulator. */
+export const tuiCmd = async (terminal?: string | null, behind?: (dir: string) => Promise<string | null> | null): Promise<number> => {
+  const app = await import('./tui/app');
+  const dir = app.tuiOptions(terminal).dir;
+  // Stage 6: with a host running, the checks the caller has run behind the view (`behind`), not before it.
+  if (app.hostRuns(dir)) return app.openTui(terminal, behind?.(dir) ?? undefined);
+  const note = await behind?.(dir);
+  if (note) console.log(note);
+  return app.openTui(terminal);
+};
+/** For a command that ends by showing the sessions: open the TUI now if this is a terminal (its exit code), else do nothing (null). */
+export const openTuiIfTerminal = async (): Promise<number | null> => {
+  // Inside another terminal manager's pane the view would be drawn inside its sidebar: say how to open it instead.
+  const { nestedIn } = await import('../move');
+  if (process.stdin.isTTY && process.stdout.isTTY && nestedIn(process.env)) {
+    console.log("ShiftBoss's terminal was not opened here, because this window is a pane of another terminal manager. Open a plain window and run shiftboss to see your sessions.");
+    return null;
+  }
+  return (await import('./tui/app')).openTuiIfTerminal();
+};
 /** Does `shiftboss terminal move` end in the TUI? At a terminal, when something moved, without --no-tui or --dry-run. */
 export const opensTuiAfterMove = (o: { moved: number; tty: boolean; noTui: boolean; dryRun: boolean }): boolean => o.tty && o.moved > 0 && !o.noTui && !o.dryRun;
 
