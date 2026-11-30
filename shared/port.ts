@@ -1,12 +1,26 @@
 // Which port this ShiftBoss install listens on, for the CLI, the MCP server and scripts.
 // Same order as the server: SHIFTBOSS_PORT, then "port" in the install's config file, then 4400.
 // Without this, a second install's tools would quietly talk to whichever ShiftBoss owns 4400.
-import { existsSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export function configPath(): string {
   return process.env.SHIFTBOSS_CONFIG
     ?? (process.env.SHIFTBOSS_DATA_DIR ? join(process.env.SHIFTBOSS_DATA_DIR, 'shiftboss.config.json') : join(import.meta.dir, '..', 'shiftboss.config.json'));
+}
+
+/**
+ * The data folder holds the database (tasks, chat with the lead, the Slack bot token), the status line copies, the
+ * config and the logs: readable by this user only. mkdir and SQLite follow the umask, which leaves them readable by
+ * every local user on most systems (macOS home folders are world-readable). No-op on Windows.
+ */
+export function privateDataDir(dir: string, platform: NodeJS.Platform = process.platform): void {
+  if (platform === 'win32' || !existsSync(dir)) return;
+  try { chmodSync(dir, 0o700); } catch { /* not ours: leave it */ }
+  for (const name of readdirSync(dir)) {
+    if (!/^shiftboss\.db(-wal|-shm)?$|\.json$|\.log$/.test(name)) continue;
+    try { chmodSync(join(dir, name), 0o600); } catch { /* gone meanwhile */ }
+  }
 }
 
 export function resolvePort(): number {

@@ -61,7 +61,11 @@ const MIGRATION = /[\\/](V(\d+(?:[._]\d+)*)__[^\\/]+\.sql)$/;
 /** Shared notes every session writes on purpose (memory, handoffs) are not overlaps. */
 export const DEFAULT_OVERLAP_IGNORE = ['/.claude/', '/handoffs/'];
 
-export function overlapsOf(sessionsIn: { name: string; files: string[] }[], tasks: Task[], ignore: string[] = DEFAULT_OVERLAP_IGNORE): Overlap[] {
+/**
+ * `coordinators`: sessions that hand out and follow tasks (the lead). A task id in their output is coordination,
+ * not work, so it is never a "Same task" overlap.
+ */
+export function overlapsOf(sessionsIn: { name: string; files: string[] }[], tasks: Task[], ignore: string[] = DEFAULT_OVERLAP_IGNORE, coordinators: string[] = []): Overlap[] {
   const out: Overlap[] = [];
   const norm = (f: string) => f.replace(/\\/g, '/').toLowerCase();
   const skip = ignore.map((x) => x.toLowerCase());
@@ -89,18 +93,28 @@ export function overlapsOf(sessionsIn: { name: string; files: string[] }[], task
       }
     }
   }
-  return out.concat(taskOverlaps(sessions as (typeof sessions[number] & { lines?: { text: string }[] })[], tasks));
+  return out.concat(taskOverlaps(sessions as (typeof sessions[number] & { lines?: { text: string }[] })[], tasks, coordinators));
 }
 
-/** A task owned by one session whose id shows up in another session's recent output. */
-function taskOverlaps(sessions: { name: string; lines?: { text: string }[] }[], tasks: Task[]): Overlap[] {
+/**
+ * Lines that only talk about a task (filing, assigning, noting, passing a message on), not work on it: a ShiftBoss task
+ * tool call, a session message, a handoff or report line.
+ */
+const COORDINATION = /\b(task_(add|assign|send|note|update|stage|get|new_session)|tasks_list|my_tasks|session_prompt|promise_(add|update)|ask_owner)\b|Message from|cross-session|SendMessage|ShiftBoss: T-\d+/i;
+
+/**
+ * A task owned by one session whose id shows up in another session's recent output, as work: not the session that
+ * filed it, not the lead (coordinators), not a line that only files, assigns or relays it.
+ */
+function taskOverlaps(sessions: { name: string; lines?: { text: string }[] }[], tasks: Task[], coordinators: string[] = []): Overlap[] {
   const out: Overlap[] = [];
+  const coord = new Set(coordinators);
   for (const t of tasks) {
     if (!t.session || t.stage < 1 || t.stage > 4) continue;
     const re = new RegExp('\\b' + t.id + '\\b');
     for (const s of sessions) {
-      if (s.name === t.session || !s.lines) continue;
-      const hit = s.lines.find((l) => re.test(l.text));
+      if (s.name === t.session || !s.lines || s.name === t.requester || coord.has(s.name)) continue;
+      const hit = s.lines.find((l) => re.test(l.text) && !COORDINATION.test(l.text));
       if (hit) out.push({ id: 'task:' + t.id + ':' + s.name, kind: 'Same task', severity: 'amber', where: t.id,
         title: `${t.id} belongs to ${t.session}, and ${s.name} is also working on it.`,
         a: { session: t.session, what: 'owner · ' + t.title }, b: { session: s.name, what: hit.text.slice(0, 120) },

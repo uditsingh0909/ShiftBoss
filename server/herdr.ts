@@ -22,6 +22,29 @@ export class PaneBlockedError extends Error {
   constructor() { super('It is waiting on a permission prompt: answer it in herdr'); }
 }
 
+/**
+ * Prompt text as it may be typed into a pane: line breaks become \n, and every other control character (ESC, a lone
+ * CR, Ctrl-C, the C1 range, DEL) is dropped. A prompt is text, never keys: an ESC sequence such as the bracketed-paste
+ * end marker (ESC [201~) or a CR inside the text would otherwise let one prompt break out of the paste and press keys
+ * (Enter, arrows, a "1") in whatever the pane shows next, a permission prompt included.
+ */
+export function promptText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
+}
+
+/** What a key-sending action is, for refuseKeys. */
+export type KeyAction = 'prompt' | 'interrupt' | 'close';
+
+/**
+ * The one rule applied right before keys go to a pane: nothing while it waits on a permission prompt (any key could
+ * answer it), and no close while it works. Returns the error to throw, or null to go ahead.
+ */
+export function refuseKeys(status: string | undefined, action: KeyAction): Error | null {
+  if (status === 'blocked') return new PaneBlockedError();
+  if (action === 'close' && status === 'working') return new Error('it is working');
+  return null;
+}
+
 export interface HerdrAgent {
   agent: string;
   agent_status: string;
@@ -70,8 +93,9 @@ export class Herdr {
     return run(this.bin, ['agent', 'read', pane, '--source', 'recent', '--lines', String(lines)]);
   }
   async prompt(pane: string, text: string): Promise<void> {
-    if (!text.trim()) throw new Error('Empty prompt');
-    await run(this.bin, ['agent', 'prompt', pane, text]);
+    const clean = promptText(text);
+    if (!clean.trim()) throw new Error('Empty prompt');
+    await run(this.bin, ['agent', 'prompt', pane, clean]);
   }
   async focus(pane: string): Promise<void> {
     await run(this.bin, ['agent', 'focus', pane]);
@@ -192,14 +216,13 @@ export class Herdr {
    */
   async interrupt(pane: string): Promise<void> {
     const live = parseAgentList(await run(this.bin, ['agent', 'list']), '').find((a) => a.pane_id === pane);
-    if (live?.agent_status === 'blocked') throw new PaneBlockedError();
+    const no = refuseKeys(live?.agent_status, 'interrupt'); if (no) throw no;
     await run(this.bin, ['agent', 'send-keys', pane, 'esc']);
   }
   /** Close a pane (its Claude session ends; the transcript stays, so it can be resumed). Refuses while it works or waits on a prompt. */
   async close(pane: string): Promise<void> {
     const live = parseAgentList(await run(this.bin, ['agent', 'list']), '').find((a) => a.pane_id === pane);
-    if (live?.agent_status === 'blocked') throw new PaneBlockedError();
-    if (live?.agent_status === 'working') throw new Error('it is working');
+    const no = refuseKeys(live?.agent_status, 'close'); if (no) throw no;
     await run(this.bin, ['pane', 'close', pane]);
   }
 }

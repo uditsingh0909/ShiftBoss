@@ -15,7 +15,7 @@ import { mergeSettings } from './settings';
 import { onboardingPrompt } from './onboarding';
 import { checkSpawn, checkSpawnMany, NAME_RE, NAME_RULE, SPAWN_MANY_CAP } from './fleet';
 import { isSessionId, listOutside } from './outside';
-import { PaneBlockedError } from './herdr';
+import { PaneBlockedError, promptText } from './herdr';
 import { SnapshotHub } from './stream';
 
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -654,6 +654,9 @@ export function makeApi(engine: Engine) {
           const b = await body<any>(req);
           session(name);
           const text = str(b.text, 'text', 8000);
+          // A session prompting another: never a "!" shell command, which Claude Code runs with no permission prompt
+          // (it would let one session run commands in another without the owner seeing a question).
+          if (actorOf(req) !== 'owner' && promptText(text).trim().startsWith('!')) return fail('A shell command ("!") is never sent to another session. Ask it in words instead.', 403);
           const g = await engine.act('prompt', { session: name, text }, { actor: actorOf(req), by: byOf(req, b), summary: `send a prompt to ${name}`, detail: text.slice(0, 1000) });
           if (g.status !== 'done') return done(gated(g, () => json({ ok: true })));
         }

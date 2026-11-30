@@ -11,10 +11,8 @@ that on one page, live, and keeps the work list so sessions can report into it.
 It runs on your machine, listens on `127.0.0.1` only, and never answers a permission prompt or posts
 anything on your behalf.
 
-Want to answer and steer your sessions from your phone or the web? [HeyJason](https://heyjason.dev) is
-ShiftBoss plus remote control; `heyjason migrate` brings your ShiftBoss data over, and back again if you leave.
-
 - [What it does](#what-it-does)
+- [What HeyJason adds](#what-heyjason-adds)
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
 - [Install](#install)
@@ -61,6 +59,12 @@ ShiftBoss plus remote control; `heyjason migrate` brings your ShiftBoss data ove
 
 - A PR that names a task moves it to PR open, then On dev and Live once those environments run the merge.
 - Optionally, sends a queued task's brief to its session as soon as that session has a free slot.
+
+## What HeyJason adds
+
+ShiftBoss is free and runs on one computer. [HeyJason](https://heyjason.dev) is the same control room with more:
+the phone and web apps (answer and steer your sessions from anywhere), calls from your lead, push notifications,
+several computers in one view, and a lead per workspace.
 
 ## How it works
 

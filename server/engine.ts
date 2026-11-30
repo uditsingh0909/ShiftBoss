@@ -225,6 +225,11 @@ export class Engine {
         if (!this.waitingAnswers.has(n.id)) { this.waitingAnswers.add(n.id); this.pushFeed('shiftboss', `holding your answer for ${n.session} until it is running again`); }
         continue;
       }
+      // Typing into a pane that waits on a permission prompt could answer it: hold the answer until the pane moves on.
+      if (s.status === 'blocked') {
+        if (!this.waitingAnswers.has(n.id)) { this.waitingAnswers.add(n.id); this.pushFeed('shiftboss', `holding your answer for ${n.session} until its permission prompt is answered in the terminal`); }
+        continue;
+      }
       // Claim first: if it was undone (or re-answered) since pendingAnswers ran, there is nothing to send.
       const claimed = this.store.claimSend(n);
       if (!claimed) continue;
@@ -1031,7 +1036,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
       intake: this.store.listIntake(100),
       decisions: this.store.listDecisions(30),
       health: transcripts.map(({ s, tools }) => healthOf(s, tools, tasks, settings)),
-      overlaps: overlapsOf(this.sessions.map((s) => ({ name: s.name, files: s.filesTouched, lines: s.lines })), tasks),
+      overlaps: overlapsOf(this.sessions.map((s) => ({ name: s.name, files: s.filesTouched, lines: s.lines })), tasks, undefined, [resolveLead(this.sessions, this.store.settings().leadSession ?? '')?.name].filter((n): n is string => !!n)),
       limits: this.limits(),
       releases: this.releases,
       settings,
