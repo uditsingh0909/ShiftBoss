@@ -13,6 +13,8 @@ export interface Session {
   paneId: string;
   /** Runs in herdr beside the built-in terminal (it can be moved over: shiftboss terminal move). */
   inHerdr?: boolean;
+  /** Runs in a named terminal (`shiftboss tui --terminal <name>`), not the main one. */
+  terminal?: string;
   sessionId: string | null;
   status: AgentStatus;
   cwd: string;

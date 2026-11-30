@@ -7,6 +7,10 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 
 import { resolvePort } from '../shared/port';
+import { waitLine } from '../server/automation';
+import { sessionJson } from '../cli/script';
+import { ARRANGE_ACTIONS, arrangeRequest } from './arrange';
+import pkg from '../package.json';
 
 const BASE = `http://127.0.0.1:${resolvePort()}`;
 
@@ -30,6 +34,7 @@ async function call(method: string, path: string, body?: unknown, owner?: { by?:
 }
 
 const OWNER_ASKED = z.literal(true).describe('Set to true ONLY when the owner asked you to do exactly this in this conversation. It is their decision; the feed shows you did it on their behalf.');
+const STATES = z.array(z.enum(['idle', 'done', 'blocked', 'working']));
 const heldOr = (r: any, ok: string) => (r?.__held ? r.message : ok);
 
 const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
@@ -404,9 +409,38 @@ server.registerTool('sessions_list', {
 
 server.registerTool('session_prompt', {
   title: 'Send a prompt to another session',
-  description: 'Types a prompt into another session in the terminal. Goes through the owner\'s mode (risky: waits for approval in Ask first and Safe auto).',
-  inputSchema: { session: z.string().max(100), text: z.string().min(1).max(8000), by: ME },
-}, wrap(async ({ session, text, by }) => heldOr(await call('POST', `/api/sessions/${encodeURIComponent(session)}/prompt`, { text, by }), 'sent to ' + session)));
+  description: 'Types a prompt into another session in the terminal. Goes through the owner\'s mode (risky: waits for approval in Ask first and Safe auto). With wait: true, returns once it has answered (it shows idle, done or blocked, or `until`), at most timeoutSeconds (default 300), like `shiftboss prompt --wait`.',
+  inputSchema: { session: z.string().max(100), text: z.string().min(1).max(8000), by: ME,
+    wait: z.boolean().optional(), until: STATES.optional(), timeoutSeconds: z.number().int().min(1).max(600).optional() },
+}, wrap(async ({ session, text, by, wait, until, timeoutSeconds }) => {
+  const path = `/api/sessions/${encodeURIComponent(session)}/prompt`;
+  if (!wait) return heldOr(await call('POST', path, { text, by }), 'sent to ' + session);
+  const states = until?.length ? until : ['idle', 'done', 'blocked'];
+  const total = (timeoutSeconds ?? 300) * 1000, t0 = Date.now();
+  const r = await call('POST', path, { text, by, wait: { until: states, timeoutMs: total } });
+  if (r.__held) return r.message;
+  if (!r.wait) return `sent to ${session}, but this ShiftBoss cannot wait; update it`;
+  return 'sent; ' + waitSays(session, await waitMore('wait', session, r.wait, new URLSearchParams({ until: states.join(',') }), total, t0), t0);
+}));
+
+/**
+ * Keep waiting, a request at a time, until the wait ends or the whole timeout is used. Each next request is pinned to
+ * the pane the first one saw (as `shiftboss wait` does), so a session replaced meanwhile ends the wait as gone.
+ */
+async function waitMore(kind: 'wait' | 'wait-output', session: string, first: any, query: URLSearchParams, total: number, t0: number): Promise<any> {
+  let r = first;
+  while (r.result === 'timeout' && r.more !== false) {
+    const left = total - (Date.now() - t0);
+    if (left <= 0) break;
+    const q = new URLSearchParams(query);
+    q.set('pin', r.pane);
+    q.set('timeout', String(left));
+    r = await call('GET', `/api/sessions/${encodeURIComponent(session)}/${kind}?${q}`);
+  }
+  return r;
+}
+// The same line `shiftboss wait` prints (server/automation.ts).
+const waitSays = (session: string, r: any, t0: number) => waitLine(session, { ...r, waitedMs: Date.now() - t0 });
 
 server.registerTool('session_interrupt', {
   title: 'Stop what a session is doing',
@@ -549,5 +583,160 @@ server.registerTool('update_check', {
   description: 'Check for a newer ShiftBoss version, and with install true install it (it restarts quietly).',
   inputSchema: { install: z.boolean().optional() },
 }, wrap(async ({ install }) => (await call('POST', '/api/update/check', { apply: !!install })).note));
+
+server.registerTool('status_get', {
+  title: 'ShiftBoss at a glance',
+  description: 'Version, every session (status, context, task), open tasks, what waits on the owner, and whether the terminal still runs an older version after an update and what it waits for. Like `shiftboss status --json`.',
+  inputSchema: {},
+}, wrap(async () => {
+  const s = await call('GET', '/api/snapshot');
+  return JSON.stringify({
+    version: pkg.version, running: true, url: BASE,
+    sessions: s.sessions.map((x: any) => sessionJson(x, s.tasks)),
+    openTasks: s.tasks.filter((t: any) => t.stage < 5).length,
+    waitingOnYou: s.needs.filter((n: any) => !n.answer).length,
+    terminalUpdate: s.terminalUpdate ?? null,
+  }, null, 2);
+}));
+
+server.registerTool('session_get', {
+  title: 'One session',
+  description: 'One session by name or pane id: pane, status, folder, model, context, lane, last activity, last tool, task, terminal. Like `shiftboss session get --json`.',
+  inputSchema: { session: z.string().min(1).max(100) },
+}, wrap(async ({ session }) => {
+  const s = await call('GET', '/api/snapshot');
+  const x = s.sessions.find((x: any) => x.name === session || x.paneId === session);
+  if (!x) throw new Error(`${session} is not running in the terminal runtime`);
+  return JSON.stringify(sessionJson(x, s.tasks), null, 2);
+}));
+
+server.registerTool('session_wait', {
+  title: 'Wait until a session is idle, done or waiting on someone, or shows some text',
+  description: 'Waits until the session shows one of the given states (default: idle, done or blocked), or with match / regex until its text shows that (returns the line), or the time runs out (at most 10 minutes). For "prompt, wait, then read": session_prompt with wait, or send, wait here, then read session_screen. Ends early when the session ends or is replaced. Like `shiftboss wait`.',
+  inputSchema: { session: z.string().max(100).describe('A session name, or a pane id with match/regex'), until: STATES.optional(), timeoutSeconds: z.number().int().min(1).max(600).optional(),
+    match: z.string().min(1).max(500).optional().describe('Wait until this text shows (instead of a state)'), regex: z.string().min(1).max(500).optional().describe('Wait until this pattern shows'),
+    lines: z.number().int().min(1).max(5000).optional().describe('How many last lines to look in (with match/regex)'), screen: z.boolean().optional().describe('Look only at what is on screen (with match/regex)') },
+}, wrap(async ({ session, until, timeoutSeconds, match, regex, lines, screen }) => {
+  const total = (timeoutSeconds ?? 300) * 1000, t0 = Date.now();
+  const q = new URLSearchParams({ timeout: String(total) });
+  const output = match !== undefined || regex !== undefined;
+  if (output) {
+    if (match !== undefined) q.set('match', match);
+    if (regex !== undefined) q.set('regex', regex);
+    if (lines) q.set('lines', String(lines));
+    if (screen) q.set('source', 'screen');
+  } else if (until?.length) q.set('until', until.join(','));
+  const kind = output ? 'wait-output' : 'wait';
+  const r = await waitMore(kind, session, await call('GET', `/api/sessions/${encodeURIComponent(session)}/${kind}?${q}`), q, total, t0);
+  return waitSays(session, r, t0);
+}));
+
+server.registerTool('need_undo', {
+  title: 'Take back an answer',
+  description: "Takes back the owner's answer to a Needs you item: within 10 seconds nothing is sent; later, the session is told to disregard it. Only when the owner asked you to.",
+  inputSchema: { id: z.number().int(), owner_asked: OWNER_ASKED, by: ME },
+}, wrap(async ({ id, by }) => { await call('POST', `/api/needs/${id}/undo`, {}, { by }); return `took back the answer to #${id}`; }));
+
+server.registerTool('tasks_import', {
+  title: 'Import tasks',
+  description: 'Add or update many tasks at once (up to 2000), matched on extId, so running it again updates instead of adding twice. Each: extId, title, stage 0-6 (inbox, queued, progress, pr, dev, live, told), optional ask, requester, source, sourceUrl, session, prio, held, links. Like `shiftboss import <tasks.json>`.',
+  inputSchema: { tasks: z.array(z.object({ extId: z.string().min(1).max(200), title: z.string().min(1).max(300), stage: z.number().int().min(0).max(6) }).passthrough()).min(1).max(2000) },
+}, wrap(async ({ tasks }) => { const r = await call('POST', '/api/import', { tasks }); return `${r.created} added, ${r.updated} updated`; }));
+
+server.registerTool('replacements_list', {
+  title: 'Session replacements under way',
+  description: 'Replacements of the last day (session_replace): old -> new name, state, error, and when the old session can be closed. Ids for replacement_cancel.',
+  inputSchema: {},
+}, wrap(async () => {
+  const s = await call('GET', '/api/snapshot');
+  if (!s.replacements?.length) return 'No replacements in the last day.';
+  return s.replacements.map((x: any) => `${x.id}  ${x.oldName} -> ${x.newName}  ${x.state}${x.error ? '  (' + x.error + ')' : ''}${x.state === 'done' ? `  ${x.oldName} can be closed` : ''}`).join('\n');
+}));
+
+server.registerTool('terminal_move', {
+  title: "Move herdr sessions into ShiftBoss's terminal",
+  description: "Moves sessions still running in herdr into ShiftBoss's built-in terminal: each restarts there with `claude --resume` (same Claude session and full history, same folder and model, same name, so its tasks, lane, lead setting and monitors stay with it), and its herdr pane closes once the new one runs. Only idle or done sessions move, one at a time; working ones, ones waiting on a permission prompt or a question, ones holding a scheduled job or a recent background command wait and are listed with why. If anything fails the herdr pane is left as it was. dryRun: only list what would move. Do not move yourself mid-task: you would be restarted.",
+  inputSchema: { sessions: z.array(z.string().min(1).max(100)).max(50).optional(), all: z.boolean().optional(), dryRun: z.boolean().optional(), by: ME },
+}, wrap(async ({ sessions, all, dryRun, by }) => {
+  const r = await call('POST', '/api/terminal/move', { sessions, all: all ?? !sessions?.length, dryRun: dryRun ?? false, by });
+  if (r.__held) return r.message;
+  if (r.dryRun) return r.plan.length ? r.plan.map((x: any) => `${x.name}: ${x.wait ? 'waits: ' + x.wait : 'would move now'}`).join('\n') : 'No session runs in herdr.';
+  return r.results.length ? r.results.map((x: any) => `${x.name}: ${x.result}${x.why ? ' (' + x.why + ')' : ''}`).join('\n') : 'No session runs in herdr.';
+}));
+
+server.registerTool('terminal_layout', {
+  title: "The built-in terminal's workspaces, tabs and panes",
+  description: "Read only: every workspace (one per folder), tab and pane of ShiftBoss's own terminal, with their ids (w2, t5, p12), labels, folders and which session runs where; and the terminals on this computer (the main one and named ones). Use the ids with terminal_arrange.",
+  inputSchema: {},
+}, wrap(async () => {
+  const [l, terminals] = await Promise.all([call('GET', '/api/terminal/layout'), call('GET', '/api/terminals').catch(() => [])]);
+  return JSON.stringify({
+    workspaces: l.workspaces.map((w: any) => ({ id: w.workspace_id, label: w.label, folder: w.folder, focused: !!w.focused })),
+    tabs: l.tabs.map((t: any) => ({ id: t.tab_id, workspace: t.workspace_id, number: t.number, label: t.label, panes: t.pane_count, focused: !!t.focused })),
+    panes: l.panes.map((p: any) => ({ id: p.pane_id, tab: p.tab_id, workspace: p.workspace_id, name: p.name || null, label: p.label || null, kind: p.agent === 'claude' ? 'session' : 'terminal', status: p.agent === 'claude' ? p.status : null, cwd: p.cwd_now || p.cwd, focused: !!p.focused })),
+    terminals: (terminals as any[]).map((r) => ({ name: r.name, main: r.main, running: r.running, savedPanes: r.saved })),
+  }, null, 1);
+}));
+
+server.registerTool('terminal_arrange', {
+  title: "Arrange the built-in terminal",
+  description: "The owner's terminal, like `shiftboss workspace|tab|pane`: create, rename, move or close a workspace or tab; split, focus, zoom, resize, swap, rename, move, clear or close a pane; read a pane's text, what runs in it, its neighbour, or a tab's arrangement. New ones open a plain shell; nothing is typed into a pane. A close refuses a pane that works or waits on a prompt unless force. It is the owner's: only when they asked, and only while they let Claude make their decisions. Ids from terminal_layout.",
+  inputSchema: {
+    action: z.enum(ARRANGE_ACTIONS), id: z.string().max(10).optional().describe('The workspace, tab or pane id (w2, t5, p12); not for *_create'),
+    label: z.string().max(80).optional(), cwd: z.string().max(400).optional(), workspace: z.string().max(10).optional().describe('tab_create: in which workspace; pane_move: with new_tab'),
+    tab: z.string().max(10).optional().describe('pane_move: to which tab'), direction: z.enum(['left', 'right', 'up', 'down']).optional(),
+    amount: z.number().optional().describe('pane_resize: a share of the tab, default 0.05'), with: z.string().max(10).optional().describe('pane_swap: the other pane'),
+    position: z.number().int().min(0).optional().describe('workspace_move / tab_move: 0 is first'), force: z.boolean().optional(), focus: z.boolean().optional().describe('Show the new one in the open terminal'),
+    env: z.record(z.string(), z.string()).optional().describe('Environment for a new shell'), zoom: z.enum(['on', 'off', 'toggle']).optional(),
+    new_tab: z.boolean().optional(), new_workspace: z.boolean().optional(), lines: z.number().int().min(1).max(5000).optional(), screen: z.boolean().optional(),
+    owner_asked: OWNER_ASKED, by: ME,
+  },
+}, wrap(async ({ action, owner_asked: _o, by, ...a }) => {
+  const q = arrangeRequest(action, a);
+  const r = await call(q.method, q.path, q.body, { by });
+  if (action === 'pane_read') return r.text;
+  return JSON.stringify(r, null, 1);
+}));
+
+server.registerTool('worktree', {
+  title: 'Git worktrees as workspaces',
+  description: "Like `shiftboss worktree`. list: a repository's worktrees and the workspace each is open in. create: a new checkout on a branch (made from base, default HEAD, when it does not exist), opened as a workspace under the repository's. open: an existing worktree as a workspace. remove: closes its workspace and removes the checkout; the branch stays, and changes not committed stop it (a forced remove is asked twice at the owner's own terminal: shiftboss worktree remove --force). The repository: workspace, or cwd (default: this session's folder). create, open and remove are the owner's: only when they asked.",
+  inputSchema: {
+    action: z.enum(['list', 'create', 'open', 'remove']), workspace: z.string().max(10).optional(), cwd: z.string().max(400).optional(),
+    branch: z.string().max(200).optional(), base: z.string().max(200).optional(), path: z.string().max(400).optional(), label: z.string().max(80).optional(), focus: z.boolean().optional(),
+    owner_asked: OWNER_ASKED.optional().describe('Needed for create, open and remove'), by: ME,
+  },
+}, wrap(async ({ action, workspace, cwd, branch, base, path, label, focus, owner_asked, by }) => {
+  const where = { ...(workspace ? { workspace } : {}), ...(cwd ? { cwd } : !workspace ? { cwd: process.cwd() } : {}) };
+  if (action === 'list') return JSON.stringify(await call('GET', `/api/worktrees?${new URLSearchParams(where as Record<string, string>)}`), null, 1);
+  if (owner_asked !== true) throw new Error('Worktrees are the owner\'s: pass owner_asked: true only when they asked you to.');
+  if (action === 'create') return JSON.stringify(await call('POST', '/api/worktrees', { ...where, branch, base, path, label, focus: focus === true }, { by }), null, 1);
+  if (action === 'open') {
+    if (!branch && !path) throw new Error('open needs branch or path');
+    return JSON.stringify(await call('POST', '/api/worktrees/open', { ...where, branch, path, label, focus: focus === true }, { by }), null, 1);
+  }
+  const target = workspace && /^w\d{1,6}$/.test(workspace) ? { workspace } : path ? { path } : null;
+  if (!target) throw new Error('remove needs workspace (an id like w3) or path');
+  const r = await call('POST', '/api/worktrees/remove', { ...target, force: false }, { by });
+  return `removed ${r.path}; its branch stays`;
+}));
+
+server.registerTool('terminal_update_status', {
+  title: 'Does the terminal run this version?',
+  description: "After an update: whether ShiftBoss's terminal already runs the new version, and if not, what it waits for (it moves by itself once every session is idle). Read only: updating it now is the owner's, from their own terminal (shiftboss terminal update --now); a session cannot update the terminal it runs in.",
+  inputSchema: {},
+}, wrap(async () => {
+  // The lines `shiftboss terminal update` prints (server/hostupdate.ts terminalUpdateLines), without the terminal code.
+  const st = await call('GET', '/api/terminal/update');
+  const rows: any[] = st.terminals ?? [];
+  if (!rows.length) return st.state === 'current' || st.state === 'none' ? st.note : 'The terminal is not running; it starts as this version.';
+  return rows.map((t) => (rows.length > 1 || t.name !== 'main' ? `${t.name}: ` : '') + t.note + (t.state === 'waiting' && t.blockers?.length ? '\n  It updates by itself as soon as nothing is left running (unless updating by itself is off).' : '')).join('\n');
+}));
+
+server.registerTool('api_schema', {
+  title: 'The local API for scripts',
+  description: 'The routes of the local HTTP API that scripts use, as an OpenAPI document (GET /api/schema). Like `shiftboss api schema`.',
+  inputSchema: {},
+}, wrap(async () => JSON.stringify(await call('GET', '/api/schema'), null, 1)));
 
 await server.connect(new StdioServerTransport());

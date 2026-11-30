@@ -6,7 +6,8 @@ import { loadConfig } from '../server/config';
 type Call = (method: string, path: string, body?: unknown, owner?: boolean) => Promise<any>;
 
 /** A Claude Code session running the command (not the owner at their own keyboard). */
-export const runBySession = (env: Record<string, string | undefined>) => env.CLAUDECODE === '1' || !!env.CLAUDE_CODE_SESSION_ID;
+import { runBySession } from './layout';
+export { runBySession };
 
 export const TERMINAL_HELP = `shiftboss terminal: ShiftBoss's built-in terminal
 
@@ -31,6 +32,17 @@ export const ATTACH_HELP = `shiftboss attach <session name or pane id> [--termin
 
   Look at and type into a session of the built-in terminal. Ctrl+\\ detaches; the session keeps running.
   shiftboss terminal ls lists them.`;
+
+/** The words of `args` that are not flags; `valued` names the flags that take the next word as their value. */
+export function positional(args: string[], valued: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('--')) { if (!a.includes('=') && valued.includes(a.slice(2)) && i + 1 < args.length) i++; continue; }
+    out.push(a);
+  }
+  return out;
+}
 
 /** Runs `attach`, `terminal …` or `terminals`; the exit code. */
 export async function terminalCommand(cmd: string, pos: string[], flags: Record<string, string>, call: Call): Promise<number> {
