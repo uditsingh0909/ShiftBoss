@@ -31,11 +31,16 @@ anywhere but the one upgrade section in the README.
 | `server/gitstatus.ts` | The git row under each workspace in the view: `git status --porcelain=v2` read, `GitWatch` (the folders a view asked about through `GET /api/git/status`), the snapshot's `git` |
 | `server/worktree.ts` | Git worktrees through an argument list (never a shell): list, add, remove, branch names, which workspace a worktree is listed under. A remove never deletes the branch. `/api/worktrees` |
 | `server/terminal/prompt.ts`, `form.ts` | Pure: a Claude Code prompt read from a pane's visible screen (permission prompt or question, its choices, `sure`, `multi`), Claude's question form; the host uses them again right before `choose` / `form` types. `test/prompt.test.ts`, `test/prompt-answer.test.ts` |
+| `server/automation.ts` | Scripting: waits pinned to a pane (`waitForStatus`, `waitForOutput`), the exit codes (`EXIT`), the typed event stream (`eventView`, `diffEvents`). Pure plus one loop over a clock the caller gives. `test/automation.test.ts` |
+| `server/schema.ts` | The OpenAPI document of the routes scripts use (`GET /api/schema`, `shiftboss api schema`); `test/stage5.test.ts` keeps it in step with the API. Add a route there when a script command gains one |
+| `cli/script.ts`, `cli/layout.ts`, `cli/worktree.ts` | `shiftboss prompt --wait`, `wait`, `events`, the `--json` shapes; `shiftboss workspace\|tab\|pane …` (owner only; a Claude Code session needs `--as-owner`); `shiftboss worktree` (asks twice before a forced remove) |
+| `cli/completion.ts` | `shiftboss completion <shell>` from one table of commands (`COMMANDS`); keep it in step when a command is added |
+| `mcp/parity.ts`, `mcp/arrange.ts` | Every `shiftboss` command beside the MCP tool that does the same, or why it has none; `terminal_arrange` builds its requests exactly as `cli/layout.ts`. `test/parity.test.ts` checks the table both ways and runs the real MCP server and CLI against the API. A new command or tool goes in the table, with its other side |
 | `server/move.ts` | Pure rules for moving sessions off herdr into the built-in terminal; `Engine.moveSessions` runs the move |
 | `server/hostupdate.ts` | After an update: hands an older terminal host over to this version's once every session is idle (`autoHostUpdate`); `shiftboss terminal update` |
 | `server/entry.ts` | The compiled server's entry (desktop): also runs the terminal host (`__terminal-host`) and `attach` |
 | `cli/terminal.ts` | `shiftboss attach` and `shiftboss terminal ls\|stop\|update\|check\|speed\|move\|delete`, `shiftboss terminals` |
-| `server/panes.ts` | Pure rules for sharing herdr tabs: which tab a new session joins, which pane to split, tab names, the Tidy plan |
+| `server/panes.ts` | Pure rules for sharing terminal tabs: which tab a new session joins, which pane to split, tab names, the Tidy plan |
 | `shared/floor.ts` | The Floor's rules: who sits where (pods per lane, lead office, ops desk, lounge for idle), desk states, KPIs |
 | `web/floor/scene.ts` | The Floor: the three.js office (loaded only on that page), rebuilt when someone moves, updated in place otherwise |
 | `web/pages/floor.tsx` | The Floor page: full screen, no sidebar, panels that follow what you click |
@@ -53,7 +58,7 @@ anywhere but the one upgrade section in the README.
 | `server/monitors.ts` | Pure rules for monitors (schedule, alerting, due-check selection, prompts); the engine sends checks only through `Engine.sendMonitorCheck` |
 | `scripts/setup.ts` | One-shot setup (checks, config, start, and opt-in MCP / status line / login / intake). `SETUP.md` is the runbook Claude Code follows with it |
 | `server/update.ts` | Self-update: fetch, fast-forward only, reinstall packages if needed, build check, roll back, exit 75 for run.sh |
-| `server/outside.ts` | Claude sessions outside herdr, for bringing them in with `--resume` |
+| `server/outside.ts` | Claude sessions outside the terminal, for bringing them in with `--resume` |
 | `shared/port.ts` | The install's port for the CLI, MCP and scripts: env, then config, then 4400 |
 | `cli/shiftboss.ts` | CLI over the HTTP API |
 | `cli/statusline-tap.cjs` | Status line tap: copies Claude Code's status JSON to `data/status/`, then runs the user's own command |

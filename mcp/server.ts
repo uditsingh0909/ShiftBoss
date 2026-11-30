@@ -48,7 +48,7 @@ const LINK = z.string().url().max(500).optional()
 const DIRECTION = z.enum(['inbound', 'outbound']).optional()
   .describe('inbound: someone asked us or wrote to the owner. outbound: the owner or a session said or sent it. Always pass it for Slack and Gmail items');
 
-const server = new McpServer({ name: 'shiftboss', version: '0.1.0' });
+const server = new McpServer({ name: 'shiftboss', version: pkg.version });
 
 server.registerTool('task_stage', {
   title: 'Move a task',

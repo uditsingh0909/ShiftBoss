@@ -1,6 +1,6 @@
 {
   "name": "shiftboss-desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "ShiftBoss desktop app (Tauri): the ShiftBoss server plus a native window, tray icon and notifications.",
   "scripts": {
