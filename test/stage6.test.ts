@@ -29,7 +29,7 @@ import { checkConfig } from '../server/config';
 const isWin = process.platform === 'win32';
 const ROOT = join(import.meta.dir, '..');
 
-export async function until<T>(what: string, f: () => T | null | undefined | false | Promise<T | null | undefined | false>, ms = 10_000): Promise<T> {
+export async function until<T>(what: string, f: () => T | null | undefined | false | Promise<T | null | undefined | false>, ms = 30_000): Promise<T> {
   const end = Date.now() + ms;
   let last: unknown;
   while (Date.now() < end) {
@@ -257,7 +257,7 @@ function installFakeClaude(folder: string): string {
 
 async function startHost(folder: string, flags: string[] = [], env: Record<string, string> = {}): Promise<HostConnection> {
   spawn(process.execPath, [join(ROOT, 'server', 'terminal', 'builtin', 'host.ts'), folder, ...flags], { detached: true, stdio: 'ignore', env: { ...process.env, ...env } }).unref();
-  return until('the host', async () => { const i = readHostInfo(folder); return i && pidAlive(i.pid) ? HostConnection.open(i.socket, i.token) : null; }, 15_000);
+  return until('the host', async () => { const i = readHostInfo(folder); return i && pidAlive(i.pid) ? HostConnection.open(i.socket, i.token) : null; }, 60_000);
 }
 async function killHost(folder: string, c: HostConnection): Promise<void> {
   const i = readHostInfo(folder)!; c.close(); process.kill(i.pid, 'SIGKILL');
@@ -275,7 +275,7 @@ describe.skipIf(isWin)('a real host keeps splits, zoom and the focus over a rest
   const tdir = join(root, 'terminal'), w = join(root, 'work');
   const env = { HOME: root, SHIFTBOSS_SHELL: '/bin/sh', PS1: '$ ', ENV: '' };
   let c: HostConnection;
-  afterAll(async () => { if (isWin) return; c?.close(); await stopHost(tdir); rmSync(root, { recursive: true, force: true }); }, 20_000);
+  afterAll(async () => { if (isWin) return; c?.close(); await stopHost(tdir); rmSync(root, { recursive: true, force: true }); }, 60_000);
 
   test('three panes split by hand and zoomed in one tab, the owner in another tab: all of it after a kill and a new host', async () => {
     mkdirSync(w, { recursive: true });
@@ -288,7 +288,7 @@ describe.skipIf(isWin)('a real host keeps splits, zoom and the focus over a rest
     await c.call('arrange', { tab: a.tab_id, tree, zoom: null });
     await c.call('zoom', { pane: b.pane_id, mode: 'on' });
     await c.call('focus', { pane: e.pane_id });
-    const l = await until('layout.json with all of it', () => { const x = readLayout(join(tdir, 'layout.json')); return x && x.focused === e.pane_id && x.tabs[0]?.arr?.zoom === b.pane_id ? x : null; }, 15_000);
+    const l = await until('layout.json with all of it', () => { const x = readLayout(join(tdir, 'layout.json')); return x && x.focused === e.pane_id && x.tabs[0]?.arr?.zoom === b.pane_id ? x : null; }, 60_000);
     expect(l.tabs[0]).toMatchObject({ arr: { tree, zoom: b.pane_id }, focus: b.pane_id });
     expect(l.workspaces[0]).toMatchObject({ tab: e.tab_id });
     await killHost(tdir, c);
@@ -310,7 +310,7 @@ describe.skipIf(isWin)('a real host keeps splits, zoom and the focus over a rest
     await o.call('attach', { pane: other, cols: 80, rows: 24 });
     expect((await c.call('list')).panes.find((p: any) => p.focused).pane_id).toBe(other);
     o.close();
-  }, 20_000);
+  }, 60_000);
 });
 
 describe.skipIf(isWin)('restoring: every shell at once, the resumes 100 ms apart', () => {
@@ -319,7 +319,7 @@ describe.skipIf(isWin)('restoring: every shell at once, the resumes 100 ms apart
   const env = { PATH: `${fakeDir}:${process.env.PATH ?? ''}`, FAKE_CLAUDE_STATE: state, HOME: root, SHIFTBOSS_SHELL: Bun.which('bash') ?? '/bin/sh', PS1: '$ ' };
   const ids = Array.from({ length: 6 }, (_, i) => `0000000${i}-1111-4222-8333-444455556666`);
   let c: HostConnection | null = null;
-  afterAll(async () => { if (isWin) return; c?.close(); await stopHost(tdir); rmSync(root, { recursive: true, force: true }); }, 20_000);
+  afterAll(async () => { if (isWin) return; c?.close(); await stopHost(tdir); rmSync(root, { recursive: true, force: true }); }, 60_000);
   const writeSaved = () => {
     mkdirSync(tdir, { recursive: true, mode: 0o700 });
     writeFileSync(join(tdir, 'layout.json'), layoutText({ workspaces: [{ id: 'w1', label: '' }], tabs: ids.map((_, i) => ({ id: `t${i + 1}`, workspace: 'w1', label: '' })),
@@ -332,7 +332,7 @@ describe.skipIf(isWin)('restoring: every shell at once, the resumes 100 ms apart
     writeSaved();
     const t0 = Date.now();
     c = await startHost(tdir, [], env);
-    const at = await until('six resume lines', () => { const t = typedAt(); return t.length === 6 ? t : null; }, 20_000);
+    const at = await until('six resume lines', () => { const t = typedAt(); return t.length === 6 ? t : null; }, 60_000);
     for (let i = 1; i < at.length; i++) expect(at[i] - at[i - 1]).toBeGreaterThanOrEqual(95); // the log's clock is in milliseconds
     expect(at[5] - at[0]).toBeLessThan(2000); // one after the other used to take 6 × (0.4 s quiet + 0.5 s gap) at least
     expect(at[0] - t0).toBeLessThan(6000);
@@ -358,7 +358,7 @@ describe.skipIf(isWin)('a client that does not read: the host drops its output a
   const root = isWin ? '' : realpathSync(mkdtempSync(join(tmpdir(), 'hj-s6slow-')));
   const tdir = join(root, 'terminal'), w = join(root, 'work');
   let c: HostConnection;
-  afterAll(async () => { if (isWin) return; c?.close(); await stopHost(tdir); rmSync(root, { recursive: true, force: true }); }, 20_000);
+  afterAll(async () => { if (isWin) return; c?.close(); await stopHost(tdir); rmSync(root, { recursive: true, force: true }); }, 60_000);
 
   test('a flood to a stalled client stays bounded, the host answers others meanwhile, and the client gets the screen afterwards', async () => {
     mkdirSync(w, { recursive: true });
@@ -542,7 +542,7 @@ describe.skipIf(isWin)('mouse feel in the real view', () => {
   const shellAsks: any[] = [];
   const read = async (id: string) => String((await c.call('read', { pane: id, lines: 80 })).text);
   const attached = async () => Object.fromEntries(((await c.call('list')).panes as any[]).map((p) => [p.pane_id, p.attached]));
-  afterAll(async () => { if (isWin) return; view?.proc.kill(); c?.close(); await stopHost(dir3); api3?.stop(true); rmSync(base3, { recursive: true, force: true }); }, 20_000);
+  afterAll(async () => { if (isWin) return; view?.proc.kill(); c?.close(); await stopHost(dir3); api3?.stop(true); rmSync(base3, { recursive: true, force: true }); }, 60_000);
 
   test('two panes side by side in one tab, a second tab; the left pane runs cat -v', async () => {
     mkdirSync(w3, { recursive: true });
@@ -580,7 +580,7 @@ describe.skipIf(isWin)('mouse feel in the real view', () => {
     await Bun.sleep(300);
     view.type('\x1b'); view.type('\r');
     await until('Esc in the pane', async () => (await read(ids[0])).includes('^['));
-  }, 20_000);
+  }, 60_000);
 
   test('a right-click on another tab goes to that tab, then opens its menu', async () => {
     const tab = await until('the second tab', () => { const l = view.lines()[0]; const i = l.indexOf('two'); return i >= 0 ? i : null; });
@@ -592,7 +592,7 @@ describe.skipIf(isWin)('mouse feel in the real view', () => {
     const one = view.lines()[0].indexOf(' 1 ');
     view.click(one + 1, 0);
     await until('back on the first tab', async () => (await attached())[ids[0]] === 1);
-  }, 20_000);
+  }, 60_000);
 
   test('the first click on another pane also reaches its program when it asked for the mouse', async () => {
     // The program asks for the mouse while the view shows it (the view learns it from the pane's output).
@@ -601,7 +601,7 @@ describe.skipIf(isWin)('mouse feel in the real view', () => {
     const right = await until('the right box', () => { const l = view.lines()[1]; const i = l.lastIndexOf('┌'); return i > 40 ? i : null; });
     view.click(right + 5, 6);
     await until('the click in the right pane', async () => /\^\[\[<0;\d+;\d+M/.test((await read(ids[1])).replace(/\n/g, '')));
-  }, 20_000);
+  }, 60_000);
 
   test('a selection dragged past the top and held there keeps scrolling back', async () => {
     const left = view.lines()[1].indexOf('┌');
@@ -613,7 +613,7 @@ describe.skipIf(isWin)('mouse feel in the real view', () => {
     const back = await until('scrolled back', () => { const m = view.screen().match(/scrolled back (\d+) of/); return m ? Number(m[1]) : null; });
     expect(back).toBeGreaterThan(9); // more than the 3 + 3 two moves give at once: the hold kept scrolling
     view.proc.terminal!.write(`\x1b[<0;${left + 4};1m`);
-  }, 20_000);
+  }, 60_000);
   test('the view\'s settings from the config: the sidebar 30 wide, the wheel 7 lines, + opens a tab at once with no name asked', async () => {
     expect(view.lines()[1].indexOf('┌')).toBe(30); // the sidebar's 29 columns and its rule, then the first box
     const left = view.lines()[1].indexOf('┌');
@@ -628,7 +628,7 @@ describe.skipIf(isWin)('mouse feel in the real view', () => {
     await until('a new pane', async () => ((await c.call('list')).panes as any[]).length === before + 1);
     expect(view.screen()).not.toContain('│new tab');
     expect(shellAsks.at(-1).name).toBeUndefined(); // no name was asked for: a tab without one
-  }, 20_000);
+  }, 60_000);
 });
 
 // ---------- close questions and notes (chunk 7) ----------
@@ -702,7 +702,7 @@ describe.skipIf(isWin)('a real host reads the window title', () => {
   const root = isWin ? '' : realpathSync(mkdtempSync(join(tmpdir(), 'hj-s6st-')));
   const tdir = join(root, 'terminal'), w = join(root, 'work');
   let c: HostConnection;
-  afterAll(async () => { if (isWin) return; c?.close(); await stopHost(tdir); rmSync(root, { recursive: true, force: true }); }, 20_000);
+  afterAll(async () => { if (isWin) return; c?.close(); await stopHost(tdir); rmSync(root, { recursive: true, force: true }); }, 60_000);
 
   test('a spinner in the title is working; the idle title after it, with nobody looking, is done', async () => {
     mkdirSync(w, { recursive: true });

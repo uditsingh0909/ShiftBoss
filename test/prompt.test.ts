@@ -387,6 +387,59 @@ describe("prompt shapes: Claude's questions (AskUserQuestion, 2.1.332)", () => {
   });
 });
 
+describe('prompt shapes: a narrow pane wraps the options', () => {
+  const R = '─'.repeat(40), D = '╌'.repeat(40);
+  const wrappedAt = (indent: string) => `${R}
+ Bash command
+${D}
+ npm test
+${D}
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for npm
+${indent}commands in /path/to/project
+   3. No, and tell Claude what to do
+${indent}differently (esc)
+
+ Esc to cancel`;
+  const full = ['Yes', "Yes, and don't ask again for npm commands in /path/to/project", 'No, and tell Claude what to do differently (esc)'];
+
+  test('a permission prompt whose options wrap at a smaller indent, or at the first column, is read whole and sure', () => {
+    for (const indent of ['   ', '']) {
+      const p = readPrompt(wrappedAt(indent))!;
+      expect(p.choices.map((c) => c.label)).toEqual(full);
+      expect(p.choices.map((c) => c.kind)).toEqual(['allow', 'allow_always', 'deny']);
+      expect(p.sure).toBe(true);
+      // The same prompt as on a wide screen: an answer read on one is typed into the other.
+      expect(promptKey(p)).toBe(promptKey(readPrompt(wrappedAt(indent).replace(/npm\n\s*commands/, 'npm commands').replace(/do\n\s*differently/, 'do differently'))!));
+    }
+  });
+
+  test("a question's option label that wraps goes on in its label; its description stays the description", () => {
+    const q = `${R}
+ ☐ Database
+
+ Which database should the cache use?
+
+ ❯ 1. Redis, the in-memory store everyone
+   already runs
+      In memory, fast
+   2. SQLite
+      A file next to the app
+   3. Type something.
+
+ Enter to select · ↑/↓ to navigate · Esc to cancel`;
+    const p = readPrompt(q)!;
+    expect(p.choices.map((c) => [c.label, c.description ?? null])).toEqual([['Redis, the in-memory store everyone already runs', 'In memory, fast'], ['SQLite', 'A file next to the app'], ['Type something.', null]]);
+    expect(p.sure).toBe(true);
+  });
+
+  test('a short line under the last option is not taken for a wrap: the key hints, Submit', () => {
+    const p = readPrompt(wrappedAt('').replace('\n\n Esc to cancel', '\nEsc to cancel'))!;
+    expect(p.choices.at(-1)!.label).toBe('No, and tell Claude what to do differently (esc)');
+  });
+});
+
 describe('prompt shapes: how a screen is caught', () => {
   const dialog = S.askScreen({ questions: ASKED('long'), width: 80 });
   const bash = S.permScreen({ ...S.PERMS.bash('/p'), width: 80 });

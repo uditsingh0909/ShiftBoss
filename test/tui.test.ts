@@ -2240,7 +2240,9 @@ afterAll(async () => {
   rmSync(base, { recursive: true, force: true });
 });
 
-async function until<T>(what: string, f: () => T | null | undefined | false | Promise<T | null | undefined | false>, ms = 10_000): Promise<T> {
+/** The default wait: long, so a busy computer (the whole suite, or CI) is slow, not wrong. A wait that is met returns at once. */
+const WAIT_MS = 30_000;
+async function until<T>(what: string, f: () => T | null | undefined | false | Promise<T | null | undefined | false>, ms = WAIT_MS): Promise<T> {
   const end = Date.now() + ms;
   let last: unknown;
   while (Date.now() < end) {
@@ -2337,6 +2339,14 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
   const owner = { x: '1', actor: 'owner', by: null };
   let tui: ReturnType<typeof startTui>;
   const read = async (id: string) => String((await c.call('read', { pane: id, lines: 50 })).text);
+  /** A command typed at a pane's shell has run: the shell is back at its prompt after it (instead of a fixed sleep, so a
+   *  busy computer does not click before the program's terminal modes are in force). A moment more for the view. */
+  const ran = async (id: string, cmd: string) => {
+    // First its echo, then a bare prompt after it. (A command that switches screens is waited on by what it shows.)
+    await until(`${cmd} typed`, async () => (await read(id)).includes(cmd));
+    await until(`${cmd} ran`, async () => { const t = (await read(id)).trimEnd(); const last = t.slice(t.lastIndexOf('\n') + 1); return last.trim() === '$' && !last.includes(cmd); });
+    await Bun.sleep(150);
+  };
   const hostPanes = async (): Promise<any[]> => (await c.call('list')).panes;
   const hostTabs = async (): Promise<any[]> => (await c.call('list')).tabs;
   const hostSpaces = async (): Promise<any[]> => (await c.call('list')).workspaces;
@@ -2427,7 +2437,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
       },
     });
     expect(api.port).not.toBe(4400);
-  }, 30_000);
+  }, 90_000);
 
   test('it never opens empty: with no pane at all it opens a shell by itself, in a workspace named after the folder', async () => {
     tui = startTui(api!.port!);
@@ -2470,14 +2480,14 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await sizes({ [shells[0]]: '86x21' });
     expect((await hostPanes()).map((p) => [p.agent, p.attached])).toEqual([['shell', 1]]);
     expect(moveAsks().length).toBe(0); // nobody is in the other terminal: nothing to bring over
-  }, 30_000);
+  }, 90_000);
 
   test('what is typed reaches the pane; the cursor is in it', async () => {
     tui.type('echo $((6*7))-typed\r');
     await until('the shell to answer', async () => (await read(shells[0])).includes('42-typed'));
     await tui.shows('42-typed');
     await until('the cursor after the prompt', () => tui.cursorShown() && tui.term.buffer.active.cursorX === SIDE + 2 && tui.term.buffer.active.cursorY === 3);
-  }, 20_000);
+  }, 60_000);
 
   test('sessions show under agents, in two lines, wherever they are; a click on one goes to it; two panes in a tab each get a box', async () => {
     const a = await spawnPane('api');
@@ -2526,7 +2536,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await until('api to answer', async () => (await read(pane.api)).includes('api-2'));
     expect(await read(pane.web)).not.toContain('api-');
     expect(await read(shells[0])).not.toContain('api-');
-  }, 30_000);
+  }, 90_000);
 
   test('the prefix is Ctrl+b: the mode bar says so, it moves between panes, and twice sends Ctrl+b itself', async () => {
     tui.type('\x02');
@@ -2567,7 +2577,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     expect(await read(pane.api)).not.toContain('quick-');
     tui.type('\x022');
     await focused('api');
-  }, 30_000);
+  }, 90_000);
 
   test('going back to a tab seen before draws it at once, from memory and in colour; the host counts a hidden pane as nobody looking', async () => {
     tui.type('\x023');
@@ -2591,7 +2601,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     expect(ms).toBeLessThan(1000);
     await until('api and web looked at again', async () => { const x = await attached(); return x.api === 1 && x.web === 1 && x.ops === 0; });
     await focused('api');
-  }, 30_000);
+  }, 90_000);
 
   test('a workspace is named after the folder its first pane is in now: it follows cd, under spaces and on the agents\' lines', async () => {
     mkdirSync(join(work, 'notes-app'), { recursive: true });
@@ -2669,7 +2679,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await until('left', () => !bar().includes('COPY') && !tui.screen().includes('scrolled back'));
     expect(await read(pane.api)).toBe(before); // none of it was typed into the pane
     await until('the terminal cursor back in the pane', () => tui.cursorShown() && tui.term.buffer.active.cursorY < ROWS - 1);
-  }, 30_000);
+  }, 90_000);
 
   test('Go to: every terminal under its workspace; search, a state filter, the keys and the mouse take you there', async () => {
     tui.type('\x02g');
@@ -2702,7 +2712,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await focused('api');
     await until('closed by the click', () => !tui.screen().includes('Go to'));
     expect(await read(pane.api)).not.toMatch(/\/ops|gb/); // none of it was typed into a pane
-  }, 30_000);
+  }, 90_000);
 
   test('the mouse: a click focuses a pane, goes to a tab or a workspace; the wheel scrolls back; it can be turned off', async () => {
     tui.click(90, 10); // inside web's box
@@ -2761,7 +2771,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     tui.type('\x02M');
     await tui.shows('│ Mouse on │');
     expect(tui.term.modes.mouseTrackingMode).toBe('any');
-  }, 30_000);
+  }, 90_000);
 
   test('a drag inside a pane selects that pane\'s text only and copies it, and the highlight goes; a double-click takes a word; "copied to clipboard"', async () => {
     const at = tui.find('api-2', SIDE + 1)!; // the shell's answer in api's pane, at the pane's left edge
@@ -2806,7 +2816,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await until('scroll-back left', () => !tui.screen().includes('scrolled back'));
     expect(await read(pane.api)).not.toContain('[<'); // none of the mouse was typed into the pane
     expect(await read(pane.web)).not.toMatch(/api-|sel-/);
-  }, 30_000);
+  }, 90_000);
 
   test('a pane\'s scroll bar: on its right border when it has scroll-back; a click or a drag on it scrolls', async () => {
     const bar = () => tui.lines().slice(2, 21).map((l) => l[68]).join('');
@@ -2822,14 +2832,14 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await until('at the bottom', () => /^│+┃+$/.test(bar()) && !tui.screen().includes('scrolled back'));
     expect(tui.copied().length).toBe(5); // a drag on the bar selects no text
     expect(await read(pane.api)).not.toContain('[<');
-  }, 20_000);
+  }, 60_000);
 
   test('a program that asks for the mouse gets clicks, drags and the wheel in its own coordinates; right-click stays the menu until told otherwise', async () => {
     // The shell is not reading the mouse: the reports stay on its input line, shown as ^[[<… and wrapped at the pane's edge.
     const typedMouse = async () => ((await read(pane.api)).replace(/\n/g, '').match(/\^\[\[<\d+;\d+;\d+[Mm]/g) ?? []).map((r) => r.slice(3));
     const got = async (n: number) => until(`${n} reports`, async () => { const r = await typedMouse(); return r.length >= n ? r : null; });
     tui.type("printf '\\033[?1000h\\033[?1002h\\033[?1006h'\r"); // what a full-screen program sends at its start
-    await Bun.sleep(400);
+    await ran(pane.api, "printf '\\033[?1000h");
     // the pane's screen starts at column 27, row 2 of the terminal: cell (40, 10) is the pane's (14, 9), counted from 1
     tui.click(40, 10);
     expect(await got(2)).toEqual(['<0;14;9M', '<0;14;9m']);
@@ -2892,20 +2902,22 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await until('the highlight gone once copied', () => tui.bg(at.x, at.y) !== BLUE);
     // a full-screen program that did not ask for the mouse gets the wheel as arrow keys, three a notch
     tui.type("printf '\\033[?1049h'\r");
-    await Bun.sleep(400);
+    await until('the alternate screen, at its prompt', async () => (await read(pane.api)).trim() === '$');
+    await Bun.sleep(150);
     tui.type('\x1b[<65;41;11M');
     await until('three down arrows', async () => (await read(pane.api)).includes('^[[B^[[B^[[B'));
     expect(tui.screen()).not.toContain('scrolled back');
     tui.type('\x03');
     await Bun.sleep(300);
     tui.type("printf '\\033[?1049l'\r");
-    await Bun.sleep(400);
+    await until('the main screen again, at its prompt', async () => { const t = (await read(pane.api)).trimEnd(); return t.includes('plain-7') && t.slice(t.lastIndexOf('\n') + 1).trim() === '$'; });
+    await Bun.sleep(150);
     await tui.clickOn(' ops ', SIDE);
     await focused('ops');
     await until('api hidden', async () => (await attached()).api === 0);
     await tui.clickOn(' api ', SIDE);
     await focused('api');
-  }, 40_000);
+  }, 120_000);
 
   test('links: Ctrl over a web address underlines it, Ctrl+click opens it; an OSC 8 link too; the window is titled after the workspace', async () => {
     const opened = join(base, 'opened.txt');
@@ -2927,7 +2939,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     tui.type(`\x1b[<16;${here.x + 2};${here.y + 1}M\x1b[<16;${here.x + 2};${here.y + 1}m`); // an OSC 8 link: its address, not its text
     await until('opened too', () => readFileSync(opened, 'utf8').includes('https://example.org/x\n'));
     expect(tui.copied().length).toBe(6); // none of it selected text
-  }, 30_000);
+  }, 90_000);
 
   test('a tab arranged by hand: split right and down at once, focus in four directions, resize by keys and by dragging a border; kept across a restart', async () => {
     tui.type('\x021'); // the first tab: one plain shell, no box
@@ -3121,7 +3133,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     tui.type('\x1b');
     await until('the box closed', () => !tui.screen().includes('│new tab'));
     expect((await hostTabs()).length).toBe(5);
-  }, 40_000);
+  }, 120_000);
 
   test('names: a tab, a pane and a workspace are renamed in the same one-field box; a new workspace opens at once; the picker', async () => {
     // T: the tab's name
@@ -3282,7 +3294,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await Bun.sleep(300);
     expect(tui.screen()).not.toMatch(/│ (keybinds|Rename|New tab|Close)/);
     expect(tui.screen()).not.toMatch(/Move (all|here)|New session/);
-  }, 40_000);
+  }, 120_000);
 
   test('closing: a plain terminal closes at once; a session asks first, and the host refuses one that is working or at a question', async () => {
     await clickAgent('ops');
@@ -3473,7 +3485,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await tui.shows('│ settings ');
     tui.click(3, 1); // a click outside closes it
     await until('closed', () => !tui.screen().includes('│ theme   indicators'));
-  }, 30_000);
+  }, 90_000);
 
   test('commands of the owner\'s own from the config: a key with no prefix, a popup, one in the background; prefix e opens the scroll-back in $EDITOR over the tab', async () => {
     const cfgPath = join(base, 'shiftboss.config.json');
@@ -3527,7 +3539,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     writeFileSync(cfgPath, '{}');
     tui.type('\x02R');
     await tui.shows('Config reloaded');
-  }, 40_000);
+  }, 120_000);
 
   test('the keys: a box titled keybinds, with a filter line and a scroll bar', async () => {
     tui.type('\x02?');
@@ -3556,7 +3568,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await tui.shows('│keybinds ');
     tui.type('\x1b');
     await until('closed', () => !tui.screen().includes('│keybinds '));
-  }, 30_000);
+  }, 90_000);
 
   test('the sidebar folds to a rail of 3 columns and opens again: by click and by key; remembered', async () => {
     await clickAgent('api');
@@ -3590,7 +3602,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     expect(prefs().agents).toBe('priority');
     await tui.clickOn('priority');
     await until('grouped again', () => tui.side()[ROW_AGENTS] === ' agents           grouped│' && tui.side()[ROW_LIST + 1].startsWith('   api '));
-  }, 30_000);
+  }, 90_000);
 
   test('the sidebar\'s edge is dragged like a drawer: the panes follow at once, it stops at 18 and at 36 columns, and the width is remembered', async () => {
     const edge = () => tui.lines()[3].indexOf('│');
@@ -3643,12 +3655,12 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await until('half each again', () => tui.side()[ROW_RULE] === '─'.repeat(25) + '│' && tui.side()[ROW_LIST] === ' ○ work · api            │');
     await until('remembered', () => prefs().sideSplit === 0.5);
     await focused('api');
-  }, 40_000);
+  }, 120_000);
 
   test('sessions still in the other terminal come over by themselves: listed dim under agents with why, no button, a note when they arrive', async () => {
     posts.length = 0;
     others.set('billing', 'waiting on a permission prompt or a question');
-    const row = await until('billing under agents', () => { const i = tui.side().findIndex((l) => l.startsWith('   billing ')); return i >= 0 ? i : null; }, 15_000);
+    const row = await until('billing under agents', () => { const i = tui.side().findIndex((l) => l.startsWith('   billing ')); return i >= 0 ? i : null; }, 60_000);
     await until('why it is not here yet', () => tui.side()[row - 1] === ' ● waiting on a question │'); // one entry, as any agent's: the mark, then why in a few words
     expect([tui.fg(1, row - 1), tui.fg(3, row - 1), tui.fg(3, row)]).toEqual([HEX.overlay0, HEX.overlay0, HEX.overlay0]); // quiet: it is not here
     expect(tui.side().filter((l) => l.startsWith('   billing')).length).toBe(1);
@@ -3667,7 +3679,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await focused('api');
     // one that is free: its turn comes; the server brings it
     others.set('legacy', null);
-    await until('legacy next', () => { const i = nameRow('legacy'); return i >= 0 && tui.side()[i - 1] === ' ○ next · other terminal │'; }, 15_000);
+    await until('legacy next', () => { const i = nameRow('legacy'); return i >= 0 && tui.side()[i - 1] === ' ○ next · other terminal │'; }, 60_000);
     expect(nameRow('legacy')).toBeLessThan(nameRow('billing')); // the ones whose turn comes before the ones that wait
     await comesOver('legacy');
     await tui.shows('│ 1 session came over │'); // a note in the corner
@@ -3699,7 +3711,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     tui.type('\x03');
     await Bun.sleep(300);
     expect(await read(pane.web)).not.toContain('^[[');
-  }, 20_000);
+  }, 60_000);
 
   test('the outer terminal follows the focused pane\'s modes, and gets them back when the focus moves', async () => {
     tui.type("printf '\\033[?1h\\033[?2004h'\r");
@@ -3717,7 +3729,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await Bun.sleep(300);
     tui.type("printf '\\033[?1l'\r");
     await until('plain cursor keys again', () => !tui.term.modes.applicationCursorKeysMode);
-  }, 20_000);
+  }, 60_000);
 
   test('colours come through the emulator into the frame; a program\'s own background is kept', async () => {
     tui.type("clear; printf '\\033[1;31mRED\\033[0m \\033[48;5;22mBG\\033[0m \\033[38;2;10;20;30mRGB\\033[0m\\n'\r");
@@ -3728,7 +3740,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     expect([cell(0).getChars(), cell(0).getFgColor(), !!cell(0).isBold(), tui.bg(x0, y)]).toEqual(['R', 1, true, BG]);
     expect([cell(4).getChars(), cell(4).getBgColor()]).toEqual(['B', 22]);
     expect([cell(7).getChars(), cell(7).isFgRGB() && cell(7).getFgColor()]).toEqual(['R', 0x0a141e]);
-  }, 20_000);
+  }, 60_000);
 
   test('a narrower terminal has no sidebar; the pane is told its size', async () => {
     tui.type('\x021');
@@ -3741,7 +3753,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     tui.term.resize(COLS, ROWS);
     await until('wide again', () => tui.lines()[0].startsWith(' spaces                  │   1       api '));
     await sizes({ [shells[0]]: '86x21' });
-  }, 20_000);
+  }, 60_000);
 
   test('leaving gives the terminal back as it was; the host and everything in it keep running', async () => {
     tui.type('\x02b'); // fold the sidebar: the next start remembers it
@@ -3764,7 +3776,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     // and they still run: the server's way of typing (not the TUI's) gets an answer
     await c.call('prompt', { pane: pane.web, text: 'echo still-$((40+2))' });
     await until('web still answers', async () => (await read(pane.web)).includes('still-42'));
-  }, 20_000);
+  }, 60_000);
 
   test('starting again: plain shiftboss, the fold remembered, the 256 colours still blue; a killed view still restores the terminal', async () => {
     tui = startTui(api!.port!, [], { env: { COLORTERM: '' } }); // plain `shiftboss` at a terminal opens it too
@@ -3803,7 +3815,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     expect(tui.raw().lastIndexOf('\x1b[<u')).toBeGreaterThan(tui.raw().lastIndexOf('\x1b[>5u')); // the keyboard protocol is undone
     expect(tui.raw().lastIndexOf('\x1b[>4;0m')).toBeGreaterThan(tui.raw().lastIndexOf('\x1b[>4;2m'));
     expect((await hostPanes()).length).toBe(5);
-  }, 40_000);
+  }, 120_000);
 
   test('the prefix is a setting: with "ctrl+\\" the corner and the keys say so, and Ctrl+b is typed into the pane', async () => {
     tui = startTui(api!.port!, ['tui'], { env: { SHIFTBOSS_TUI_PREFIX: 'ctrl+\\' } });
@@ -3821,7 +3833,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     await until('the keys closed', () => !tui.screen().includes('│keybinds '));
     tui.type('\x1cq');
     expect(await tui.proc.exited).toBe(0);
-  }, 20_000);
+  }, 60_000);
 
   test('the cursor as a cell (Windows, or SHIFTBOSS_TUI_CURSOR=cell): drawn inverted in the frame; the terminal\'s own is never shown or moved', async () => {
     tui = startTui(api!.port!, ['tui'], { env: { SHIFTBOSS_TUI_CURSOR: 'cell' } });
@@ -3834,7 +3846,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     expect(tui.raw().slice(tui.raw().indexOf('\x1b[?1049h'))).not.toContain('\x1b[?25h'); // hidden from the start, never shown again
     tui.type('\x02q');
     expect(await tui.proc.exited).toBe(0);
-  }, 20_000);
+  }, 60_000);
 
   test('when the last pane closes while the view is open, a new shell opens by itself; when that fails, a note says why', async () => {
     tui = startTui(api!.port!);
@@ -3978,7 +3990,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     const outside = raw.split('\x1b[?2026h').map((f, i) => (i === 0 ? f : f.split('\x1b[?2026l')[1] ?? '')).join('');
     expect(outside).not.toMatch(/\x1b\[\d+;\d+H[^\x1b]/); // no cell is written outside a frame
     expect(outside.slice(0, -30)).not.toContain('\x1b[?25l'); // the cursor is never hidden for a frame before that frame begins
-  }, 40_000);
+  }, 120_000);
 
   test('the host stops and starts again while the view is open: the view connects again by itself, to the same panes, arranged as they were', async () => {
     tui = startTui(api!.port!);
@@ -4040,7 +4052,7 @@ describe.skipIf(isWin)('shiftboss tui, end to end', () => {
     tui.type('\x02d');
     expect(await tui.proc.exited).toBe(0);
     expect(tui.term.buffer.active.type).toBe('normal');
-  }, 40_000);
+  }, 120_000);
 
   test('`shiftboss terminal move` only prints: when nothing moved, with --no-tui, with --dry-run, and without a terminal', async () => {
     const run = async (args: string[]) => { const t = startTui(api!.port!, args); const code = await t.proc.exited; await Bun.sleep(50); return { code, out: t.raw().replace(/\r/g, ''), alt: t.raw().includes('\x1b[?1049h') }; };
@@ -4173,7 +4185,7 @@ describe.skipIf(isWin)('shiftboss tui, with a host that knows workspaces', () =>
         return new Response('not found', { status: 404 });
       },
     });
-  }, 20_000);
+  }, 60_000);
 
   test('spaces lists the workspaces, the tab row shows the tabs of the current one, agents the sessions of all', async () => {
     forgetWhere(); // stage 6: the view would open where it was left; these start from the first pane
@@ -4228,7 +4240,7 @@ describe.skipIf(isWin)('shiftboss tui, with a host that knows workspaces', () =>
     // tabs by number are the current workspace's
     tui.type('\x021');
     await tui.shows('pane p1 here');
-  }, 30_000);
+  }, 90_000);
 
   test('a host older than revision 7 keeps the order: a dragged tab stays, the corner says why; a click on a tab still goes there', async () => {
     ops.length = 0;
@@ -4236,7 +4248,7 @@ describe.skipIf(isWin)('shiftboss tui, with a host that knows workspaces', () =>
     tui.type(`\x1b[<0;${t.x + 3};1M\x1b[<32;${SIDE + 2};1M\x1b[<0;${SIDE + 2};1m`);
     await tui.shows('Reordering needs a newer ShiftBoss terminal host');
     expect(ops.some((m) => m.op === 'tab_move')).toBe(false);
-  }, 20_000);
+  }, 60_000);
 
   test('a session whose pane the host calls a shell for a moment keeps its entry and its mark; one that stays a shell loses them', async () => {
     const api = panes.find((p) => p.pane_id === 'p2')!;
@@ -4255,7 +4267,7 @@ describe.skipIf(isWin)('shiftboss tui, with a host that knows workspaces', () =>
     await until('no entry, no mark', () => !tui.side().some((l) => l.startsWith('   api ')) && tui.side()[2] === ' · acme                  │', 15_000);
     api.agent = 'claude';
     await until('a session again', there);
-  }, 30_000);
+  }, 90_000);
 
   test('notifications inside the view (a setting): a session that finished or needs you, in a card; prefix o or a click goes there; none for the tab on screen', async () => {
     const api = panes.find((p) => p.pane_id === 'p2')!;
@@ -4294,7 +4306,7 @@ describe.skipIf(isWin)('shiftboss tui, with a host that knows workspaces', () =>
     api.status = 'working';
     tui.type('\x02slllk\r\x1b'); // off again
     await until('off', () => JSON.parse(readFileSync(join(base2, PREFS_FILE), 'utf8')).toasts === 'off' && !tui.screen().includes('│ settings'));
-  }, 40_000);
+  }, 120_000);
 
   test('a new tab names the current workspace and the folder the person is in now; a split names the tab; a new workspace says so', async () => {
     tui.type('\x02c');
@@ -4313,7 +4325,7 @@ describe.skipIf(isWin)('shiftboss tui, with a host that knows workspaces', () =>
     expect(asks[2]).toEqual({ cwd: '/path/to/acme/src', newWorkspace: true, cols: 86, rows: 21 });
     await until('the new workspace, current, named after its folder', () => current() === 'src' && tui.main()[0] === tabRow(1));
     expect(tui.side().slice(2, 5)).toEqual([' ● acme                  │', ' · notes                 │', ' · src                   │']);
-  }, 30_000);
+  }, 90_000);
 
   test('a workspace is renamed and closed through the host; the host refuses a tab whose session is working', async () => {
     ops.length = 0;
@@ -4351,7 +4363,7 @@ describe.skipIf(isWin)('shiftboss tui, with a host that knows workspaces', () =>
     expect(ops.some((m) => m.op === 'input')).toBe(false); // nothing was typed into any pane for any of this
     tui.type('\x02q');
     expect(await tui.proc.exited).toBe(0);
-  }, 40_000);
+  }, 120_000);
 
   test('a host that sends no workspaces (0.3.0 and older) still shows: one workspace named after its first pane\'s folder; what it cannot do is said, or done another way', async () => {
     legacy = true;
@@ -4386,7 +4398,7 @@ describe.skipIf(isWin)('shiftboss tui, with a host that knows workspaces', () =>
     tui.type('\x02q');
     expect(await tui.proc.exited).toBe(0);
     legacy = false;
-  }, 40_000);
+  }, 120_000);
 
   test('revision 13: a pane a script asked to show is shown, once; a split a script made sits where it asked', async () => {
     ops.length = 0;
@@ -4412,7 +4424,7 @@ describe.skipIf(isWin)('shiftboss tui, with a host that knows workspaces', () =>
     tui.type('\x02q');
     expect(await tui.proc.exited).toBe(0);
     showAsk = null;
-  }, 40_000);
+  }, 120_000);
 
 });
 

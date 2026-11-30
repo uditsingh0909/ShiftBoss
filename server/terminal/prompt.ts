@@ -28,6 +28,10 @@ export type ScreenPrompt = Omit<NeedPrompt, 'remote'> & { focus?: number };
 
 /** One numbered row: "❯ 1. Yes", "  2. No", "↓ 5. More". The label starts right after the number. */
 const OPTION = /^(\s*)(?:([❯>›↑↓])\s*)?([1-9])[.)](?!\d)\s*(\S.*)$/;
+/** How far short of the widest line a line may end and still count as cut by the pane's edge (a word that did not fit). */
+const WRAP_SLACK = 16;
+/** Lines that follow an option list directly and are never the rest of an option: Submit/Next, notes, key hints. */
+const NOT_WRAPPED = /^\s*(?:[❯>]\s*)?(?:Submit|Next)$|^\s*Notes:|\b(?:Esc|Enter|Tab) to\b|↑\/↓|\bctrl\+|\bshift\+tab\b/i;
 /** A solid rule (the top of a dialog). It may carry a name ("──── monitor ─"). */
 const RULE = /^\s*[─━]{8,}/;
 /** A dashed rule (around a command or a diff inside the dialog). */
@@ -90,6 +94,9 @@ function optionBlock(lines: Line[]): { rows: Row[]; start: number; end: number }
   }
   if (start < 0) return null;
   const rows: Row[] = [];
+  // How wide the screen's text runs: a line that reaches near it and goes on below with less indent was wrapped by
+  // a pane narrower than the prompt (the terminal breaks it at a smaller indent, or at the first column).
+  const width = Math.max(0, ...lines.map((l) => l.text.length));
   let col = 0, i = start, blanks = 0;
   for (; i < lines.length; i++) {
     const line = lines[i].text;
@@ -111,9 +118,20 @@ function optionBlock(lines: Line[]): { rows: Row[]; start: number; end: number }
     }
     if (!line.trim()) { if (++blanks > 1) break; continue; }
     if (RULE.test(line) || DASHED.test(line)) break;
-    // A wrapped label or the description under an option: indented at least to where the label starts.
+    // A wrapped label or the description under an option: indented at least to where the label starts, or, in a
+    // narrow pane, any line right under one that ran to the edge (never a Submit row, notes or the key hints).
     const indent = line.length - line.trimStart().length;
-    if (blanks || indent < col - 1) break;
+    const prev = lines[i - 1]?.text ?? '';
+    const wrapped = !blanks && indent < col - 1 && prev.trim() !== '' && prev.length >= width - WRAP_SLACK && !NOT_WRAPPED.test(line);
+    if (blanks || (indent < col - 1 && !wrapped)) break;
+    if (wrapped) {
+      // The rest of the line it was cut from: the label (or the description) goes on.
+      const r = rows[rows.length - 1];
+      const text = clean(line.trim());
+      if (r.more.length) r.more[r.more.length - 1] = clean(r.more[r.more.length - 1] + ' ' + text);
+      else r.label = clean(r.label + ' ' + text);
+      continue;
+    }
     rows[rows.length - 1].more.push(clean(line.trimStart().split(/\s{3,}|\s?[│┃]/)[0]));
   }
   return { rows, start, end: i };
