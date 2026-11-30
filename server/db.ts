@@ -5,7 +5,16 @@ import { checksLeft, effectiveState, nextDueAfter } from './monitors';
 import type { ActionItem, ChatMsg, Direction, Dismissal, Monitor, MonitorCheck, MonitorLinks, MonitorNote, MonitorVerdict, Onboarding, Replacement, ReplacementState,
   AuditEntry, Decision, IntakeItem, IntakeState, Need, PromiseItem, Settings, SlackMsg, Stage, Task, TaskEvent,
 } from '../shared/types';
-import { DEFAULT_NOTIFY, DEFAULT_SLACK } from '../shared/types';
+import { DEFAULT_NOTIFY, DEFAULT_SLACK, type NeedPrompt } from '../shared/types';
+
+/** A need's stored prompt; null when there is none or it does not read as one. */
+function readNeedPrompt(raw: unknown): NeedPrompt | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const p = JSON.parse(raw);
+    return p && typeof p === 'object' && Array.isArray(p.choices) && typeof p.question === 'string' ? (p as NeedPrompt) : null;
+  } catch { return null; }
+}
 
 export const DEFAULT_SETTINGS: Settings = {
   thresholds: { warn: 70, replace: 85, needsCap: 3, staleMin: 30, stuckMin: 20, loopRepeats: 3, cacheWarnM: 300, cacheReplaceM: 500 },
@@ -16,6 +25,7 @@ export const DEFAULT_SETTINGS: Settings = {
   leadSession: '',
   watchedChannels: [],
   autoUpdate: true,
+  autoHostUpdate: true, // the terminal moves to the new version by itself once every session in it is idle
   mode: 'dry', // a new install watches first; installs from before modes keep Autopilot (see migrate)
   delegate: false, // a new install: only ShiftBoss's own screens make the owner's decisions
   notify: { ...DEFAULT_NOTIFY },
@@ -76,6 +86,8 @@ export class Store {
       merge_sha TEXT, repo TEXT NOT NULL DEFAULT '', number INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, checked_at TEXT)`);
     const ncols = this.db.query('PRAGMA table_info(needs)').all() as { name: string }[];
     if (!ncols.some((c) => c.name === 'sent_at')) this.db.exec('ALTER TABLE needs ADD COLUMN sent_at TEXT');
+    // A blocked pane's prompt as read from its screen (JSON NeedPrompt), for answering it with a click in the dashboard.
+    if (!ncols.some((c) => c.name === 'prompt')) this.db.exec('ALTER TABLE needs ADD COLUMN prompt TEXT');
     const icols = this.db.query('PRAGMA table_info(intake)').all() as { name: string }[];
     if (!icols.some((c) => c.name === 'url')) this.db.exec('ALTER TABLE intake ADD COLUMN url TEXT');
     // vetted: the owner queued or assigned this task in the UI. Only vetted tasks are sent automatically,
@@ -345,14 +357,24 @@ export class Store {
   }
 
   // ---------- needs ----------
-  private rowNeed = (r: any): Need => ({ id: r.id, kind: r.kind, source: r.source, title: r.title, body: r.body, code: r.code, answers: JSON.parse(r.answers), answer: r.answer, session: r.session, taskId: r.task_id, createdAt: r.created_at, answeredAt: r.answered_at, sentAt: r.sent_at ?? null, auto: !!r.auto });
+  private rowNeed = (r: any): Need => ({ id: r.id, kind: r.kind, source: r.source, title: r.title, body: r.body, code: r.code, answers: JSON.parse(r.answers), answer: r.answer, session: r.session, taskId: r.task_id, createdAt: r.created_at, answeredAt: r.answered_at, sentAt: r.sent_at ?? null, auto: !!r.auto, prompt: readNeedPrompt(r.prompt) });
   listNeeds(includeAnswered = true): Need[] {
     return this.db.query(`SELECT * FROM needs ${includeAnswered ? '' : 'WHERE answer IS NULL'} ORDER BY id`).all().map(this.rowNeed);
   }
-  addNeed(n: { kind: Need['kind']; source?: string; title: string; body?: string; code?: string; answers: string[]; session?: string | null; taskId?: string | null; auto?: boolean }): Need {
-    const r = this.db.query('INSERT INTO needs (kind, source, title, body, code, answers, session, task_id, created_at, auto) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(n.kind, n.source ?? '', n.title, n.body ?? '', n.code ?? '', JSON.stringify(n.answers), n.session ?? null, n.taskId ?? null, now(), n.auto ? 1 : 0);
+  addNeed(n: { kind: Need['kind']; source?: string; title: string; body?: string; code?: string; answers: string[]; session?: string | null; taskId?: string | null; auto?: boolean; prompt?: NeedPrompt | null }): Need {
+    const r = this.db.query('INSERT INTO needs (kind, source, title, body, code, answers, session, task_id, created_at, auto, prompt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(n.kind, n.source ?? '', n.title, n.body ?? '', n.code ?? '', JSON.stringify(n.answers), n.session ?? null, n.taskId ?? null, now(), n.auto ? 1 : 0, n.prompt ? JSON.stringify(n.prompt) : null);
     return this.rowNeed(this.db.query('SELECT * FROM needs WHERE id = ?').get(r.lastInsertRowid));
+  }
+  /** An open item's prompt (and its answer buttons) changed in place: the same question, read again. */
+  updateNeedPrompt(id: number, prompt: NeedPrompt, answers: string[], body: string) {
+    this.db.query('UPDATE needs SET prompt = ?, answers = ?, body = ? WHERE id = ? AND answer IS NULL').run(JSON.stringify(prompt), JSON.stringify(answers), body, id);
+  }
+  /** What became of an answer already recorded (a prompt answer that could not be typed). */
+  setNeedAnswer(id: number, answer: string) { this.db.query('UPDATE needs SET answer = ? WHERE id = ? AND answer IS NOT NULL').run(answer, id); }
+  /** Answer an open need, once: true only for the call that answered it (an answer to a prompt is typed once). */
+  claimNeed(id: number, answer: string): boolean {
+    return this.db.query('UPDATE needs SET answer = ?, answered_at = ?, sent_at = ? WHERE id = ? AND answer IS NULL').run(answer, now(), now(), id).changes === 1;
   }
   answerNeed(id: number, answer: string): Need {
     this.db.query('UPDATE needs SET answer = ?, answered_at = ? WHERE id = ? AND answer IS NULL').run(answer, now(), id);
@@ -384,7 +406,7 @@ export class Store {
     if (!r) throw new Error('No item ' + id);
     const was = this.rowNeed(r);
     if (!was.answer) throw new Error('Not answered yet');
-    if (was.auto) throw new Error('Permission prompts are answered in herdr; there is nothing to undo here');
+    if (was.auto) throw new Error('Permission prompts are answered in the terminal; there is nothing to undo here');
     this.db.query('UPDATE needs SET answer = NULL, answered_at = NULL, sent_at = NULL WHERE id = ?').run(id);
     return { was };
   }

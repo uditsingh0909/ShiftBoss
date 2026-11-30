@@ -11,6 +11,8 @@ export interface OutputLine {
 export interface Session {
   name: string;
   paneId: string;
+  /** Runs in herdr beside the built-in terminal (it can be moved over: shiftboss terminal move). */
+  inHerdr?: boolean;
   sessionId: string | null;
   status: AgentStatus;
   cwd: string;
@@ -121,7 +123,74 @@ export interface Need {
   createdAt: string;
   answeredAt: string | null;
   sentAt: string | null; // when the answer reached the session; null while it can still be undone
-  auto: boolean; // created from a blocked herdr pane
+  auto: boolean; // created from a blocked pane
+  /** A blocked pane's prompt as read from its screen (Permission items only); null when it could not be read. */
+  prompt?: NeedPrompt | null;
+}
+
+/** What a choice of a Claude Code prompt does: allow once, allow from now on, refuse (words may go with it), or anything else. */
+export type PromptChoiceKind = 'allow' | 'allow_always' | 'deny' | 'other';
+export interface PromptChoice {
+  /** The number Claude Code shows beside it, which is also the key that picks it. */
+  n: number;
+  label: string;
+  kind: PromptChoiceKind;
+  /** The line under it (a question's option), when one is shown. */
+  description?: string;
+  /** A row that takes typed words (a question's "Type something"): picked only with text. */
+  input?: boolean;
+}
+
+/** A Claude Code prompt read from the visible screen of its pane (server/terminal/prompt.ts). */
+export interface NeedPrompt {
+  /** A permission prompt, or a question Claude asks with choices. */
+  type: 'permission' | 'question';
+  /** The frame's first line ("Bash command", "Edit file"); '' when there is none. */
+  title: string;
+  question: string;
+  /** The command, file or address it is about, as shown ('' when nothing is shown). */
+  detail: string;
+  choices: PromptChoice[];
+  /** Several options at once, or several questions in one ask: answered in the terminal only. */
+  multi: boolean;
+  /** Read with confidence: every part found and every choice understood. */
+  sure: boolean;
+  /** The owner may answer it with a click in the dashboard: sure, single choice, a terminal that can type the answer.
+   *  A question form (`questions`) also with several questions or a multi-select, when the host can type it page by
+   *  page (server/terminal/form.ts). */
+  remote: boolean;
+  /** When not `remote`, why not, as a short code the dashboard can show (WhyNot). */
+  why?: WhyNot;
+  /** Claude's question form (AskUserQuestion), every question with its options as Claude Code shows them, read from the
+   *  transcript: the dashboard draws it and answers it with one entry per question. */
+  questions?: FormQuestion[];
+}
+
+/**
+ * Why a prompt is answered in the terminal only. unread: no prompt could be read from the screen; unsure: read, but
+ * not every part with confidence; multi: a permission prompt with several choices at once; old_terminal: this terminal
+ * cannot type an answer (an older host); not_on_screen: the screen does not show that very question as read (taller
+ * than the pane, or being answered in the terminal); form_not_typable: a form the host cannot type page by page (an
+ * option with a preview, an older host); moved_on: the form already moved on in the terminal.
+ */
+export type WhyNot = 'unread' | 'unsure' | 'multi' | 'old_terminal' | 'not_on_screen' | 'form_not_typable' | 'moved_on';
+
+/** One question of Claude's question form. Options are numbered as on screen; the free-text row is `kind: 'other'`. */
+export interface FormQuestion { header?: string; question: string; multi: boolean; options: FormOption[] }
+export interface FormOption { n: number; label: string; description?: string; kind?: 'other' }
+/** A person's answer to one question of a form: `question` 1-based in order, `options` the numbers picked, `text` the
+ *  words of the free-text row (only with an option of kind 'other'). */
+export interface FormAnswer { question: number; options: number[]; text?: string }
+
+/** Updating the terminal itself (server/hostupdate.ts): the main terminal and each named one that runs. */
+export interface TerminalUpdateStatus {
+  /** current: every running terminal is this version; waiting: one waits for its sessions; off: automatic update is off and one is older. */
+  state: 'none' | 'current' | 'waiting' | 'off' | 'updating' | 'updated' | 'failed';
+  note: string;
+  /** This build's terminal revision. */
+  target: number;
+  checkedAt: string | null;
+  terminals: { name: string; state: string; revision: number | null; note: string; blockers: string[] }[];
 }
 
 export interface AuditEntry { id: number; at: string; where: 'Slack' | 'Jira' | 'GitHub' | 'Email'; channel: string; text: string; by: string; approval: string; corrected: boolean; note: string }
@@ -177,6 +246,8 @@ export interface Settings {
   watchedChannels: string[];
   /** Install new versions of ShiftBoss by itself (a git checkout with no local edits). */
   autoUpdate?: boolean;
+  /** After an update, move the built-in terminal to the new version by itself once every session in it is idle. */
+  autoHostUpdate?: boolean;
   /** What ShiftBoss may do on its own: dry (Dry run), ask (Ask first), safe (Safe auto), auto (Autopilot). */
   mode?: 'dry' | 'ask' | 'safe' | 'auto';
   /** Claude can make the owner's decisions (approve, mode, settings, answers) when the owner asks it to. Off: only ShiftBoss's own screens can. */
@@ -193,6 +264,8 @@ export interface Settings {
   sessionsPerTab?: 1 | 2 | 3 | 4;
   /** Replace a worn-out session by itself (handoff first), by lifetime cache read with context as a backstop. Default on. */
   autoReplace?: boolean;
+  /** Move a herdr session into the built-in terminal once it has been idle this many minutes (0 or unset: never by itself). */
+  autoMoveFromHerdr?: number;
   /** The ShiftBoss Slack bot: where its alerts go and which. The token is kept apart and never in the snapshot. */
   slack?: SlackSettings;
 }
@@ -386,8 +459,10 @@ export const CHAT_MARK = '[ShiftBoss chat]';
 
 export interface Snapshot {
   now: string;
-  herdrOk: boolean;
-  herdrError: string | null;
+  terminalOk: boolean;
+  terminalError: string | null;
+  /** Updating the built-in terminal itself after an update (server/hostupdate.ts). */
+  terminalUpdate?: TerminalUpdateStatus | null;
   sessions: Session[];
   tasks: Task[];
   needs: Need[];

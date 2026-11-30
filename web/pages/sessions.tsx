@@ -1,7 +1,7 @@
 import { IntakeControl } from '../intake-control';
 import { useEffect, useState } from 'react';
 import { MONITOR_SESSION, resolveLead, type Replacement, type Session } from '../../shared/types';
-import { act, ago, api, Arrow, Bar, C, Card, ctxColor, Dot, Empty, fmtTok, Hero, hhmm, href, Pick, safeHref, Seg, toneColor, useSnap } from '../lib';
+import { act, ago, api, Arrow, Bar, C, Card, ctxColor, Dot, Empty, fmtTok, Hero, hhmm, href, Pick, safeHref, Seg, toast, toneColor, useSnap } from '../lib';
 import { fmtCache, wear, type Settings } from '../../shared/types';
 /** Lifetime cache against the replace line (Settings, Warnings), for bars and colours. */
 const cachePct = (s: Session, th: Settings['thresholds']) => Math.min(100, (s.cache.read / 1e6 / (th.cacheReplaceM ?? 500)) * 100);
@@ -47,9 +47,9 @@ function Alerts() {
   const st = snap.intakeState;
   const all: Alert[] = [];
   // Keys carry the state, so a dismissed item comes back when it changes (a new verdict, a new promise due …).
-  if (!snap.herdrOk) all.push({ key: 'herdr', tone: 'red', what: 'herdr is not answering', detail: snap.herdrError ?? 'Sessions cannot be read', to: href('setup') });
+  if (!snap.terminalOk) all.push({ key: 'herdr', tone: 'red', what: 'the terminal is not answering', detail: snap.terminalError ?? 'Sessions cannot be read', to: href('setup') });
   for (const n of snap.needs.filter((x) => !x.answer)) {
-    const focus = n.session ? { label: 'Open in herdr', run: () => void act(() => api('POST', `/api/sessions/${encodeURIComponent(n.session!)}/focus`), 'Opened in herdr') } : undefined;
+    const focus = n.session ? { label: 'Open in terminal', run: () => void act(() => api('POST', `/api/sessions/${encodeURIComponent(n.session!)}/focus`), 'Opened in terminal') } : undefined;
     all.push({ key: 'need' + n.id, tone: n.kind === 'Decision' ? 'amber' : 'red', what: `${n.session ?? 'A session'} needs you`, detail: n.title + ' · ' + ago(n.createdAt), to: href('needs'), action: n.auto ? focus : undefined });
   }
   for (const h of snap.health.filter((x) => !['healthy', 'waiting'].includes(x.verdict)))
@@ -73,7 +73,7 @@ function Alerts() {
       // Dismissing a monitor alert marks it fixed; the note goes to every later check ("that is intentional").
       dismiss: (note) => api('PATCH', `/api/monitors/${m.id}`, { action: 'resolve', note: note || undefined }) });
   const watched = (snap.monitors ?? []).filter((x) => x.state === 'active' || x.state === 'alerting');
-  if (watched.length && snap.herdrOk && !resolveLead(snap.sessions, MONITOR_SESSION))
+  if (watched.length && snap.terminalOk && !resolveLead(snap.sessions, MONITOR_SESSION))
     all.push({ key: 'mon-session', tone: 'amber', what: 'No monitor session running', detail: `${watched.length} monitor${watched.length === 1 ? '' : 's'} not being checked`, to: href('monitors') });
   all.sort((a, b) => (a.tone === b.tone ? 0 : a.tone === 'red' ? -1 : 1));
   const gone = new Map((snap.dismissed ?? []).map((d) => [d.key, d]));
@@ -221,12 +221,12 @@ function NewSessions({ onDone }: { onDone: () => void }) {
         <button type="button" className="pill sm" onClick={onDone}>Cancel</button>
         <button type="submit" className="pill w" disabled={!ready}>Start {rows.length || ''} session{rows.length === 1 ? '' : 's'}<Arrow dark /></button>
       </div>
-      <span className="faint" style={{ fontSize: 12 }}>They start one after another. A folder Claude has not opened before asks "trust this folder?" in herdr; only you answer that.</span>
+      <span className="faint" style={{ fontSize: 12 }}>They start one after another. A folder Claude has not opened before asks "trust this folder?" in the terminal; only you answer that.</span>
     </form>
   );
 }
 
-/** Quick action: start a Claude Code session in a new herdr tab, with an optional first prompt. Or several. */
+/** Quick action: start a Claude Code session in a new terminal tab, with an optional first prompt. Or several. */
 function NewSession({ onDone }: { onDone: () => void }) {
   const [mode, setMode] = useState<'One' | 'Several'>('One');
   return (
@@ -265,6 +265,30 @@ function NewOne({ onDone }: { onDone: () => void }) {
 }
 
 // ---------- replacing sessions ----------
+// ---------- moving sessions off herdr ----------
+type MoveResult = { name: string; result: 'moved' | 'waiting' | 'failed'; why?: string };
+/** Move herdr sessions into the built-in terminal (all idle ones when `names` is null) and say what happened. */
+async function moveOff(names: string[] | null) {
+  toast(names ? `Moving ${names.join(', ')} into ShiftBoss's terminal…` : "Moving idle sessions into ShiftBoss's terminal…");
+  await act(async () => {
+    const r = await api<{ results?: MoveResult[]; message?: string }>('POST', '/api/terminal/move', names ? { sessions: names } : { all: true });
+    if (!r.results) throw new Error(r.message ?? 'Held for approval');
+    const moved = r.results.filter((x) => x.result === 'moved').length;
+    const rest = r.results.filter((x) => x.result !== 'moved').map((x) => `${x.name}: ${x.why ?? x.result}`);
+    if (!moved && rest.length) throw new Error(rest.join('; '));
+    if (rest.length) toast(rest.join('; '));
+  }, names ? `Moved ${names.join(', ')}` : 'Moved the idle sessions; the rest wait');
+}
+
+/** "Move idle off herdr": only while some session still runs in herdr. */
+export function MoveIdle() {
+  const snap = useSnap();
+  const left = snap?.sessions.filter((s) => s.inHerdr) ?? [];
+  if (!left.length) return null;
+  const idle = left.filter((s) => s.status === 'idle' || s.status === 'done').length;
+  return <button type="button" className="pill sm" disabled={!idle} title={`${left.length} still in herdr, ${idle} idle. Each restarts in ShiftBoss's terminal with its full history and name.`} onClick={() => void moveOff(null)}>Move {idle} idle to ShiftBoss's terminal</button>;
+}
+
 const REPL_STEPS = ['Handoff asked', 'Handoff ready', 'Replacement started', 'State moved'] as const;
 /** How many of the four steps are done. */
 const stepsDone = (st: Replacement['state']) => ({ pending: 0, requested: 1, stalled: 1, ready: 2, starting: 2, started: 3, moved: 4, done: 4, failed: -1, cancelled: -1 })[st];
@@ -424,6 +448,7 @@ export function CommandCenter() {
             <a className="pill sm" href={href('roster')}>All sessions</a>
             <a className="pill sm" href={href('tasks', 'new')}>+ New task</a>
             <button type="button" className={'pill sm' + (near.length ? ' r' : '')} aria-expanded={replacing} onClick={() => { setReplacing(!replacing); setSpawning(false); }}>Replace…</button>
+            <MoveIdle />
             <button type="button" className="pill sm w" aria-expanded={spawning} onClick={() => { setSpawning(!spawning); setReplacing(false); }}>+ New session</button>
           </div>
           <Seg label="Filter" value={filter} options={['All', 'Working', 'Needs you', 'Near limit', 'Idle'] as const} onChange={setFilter} />
@@ -460,7 +485,7 @@ export function CommandCenter() {
               <div className="col" style={{ gap: 12, padding: '16px 18px', borderRadius: 16, border: '1px solid rgba(245,165,36,0.22)', background: 'rgba(245,165,36,0.04)' }}>
                 <span className="mono" style={{ fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{need.code || need.title}</span>
                 <div className="row" style={{ gap: 10 }}>
-                  <button type="button" className="pill w sm" onClick={() => act(() => api('POST', `/api/sessions/${encodeURIComponent(hero.name)}/focus`), 'Opened in herdr')}>Answer in herdr</button>
+                  <button type="button" className="pill w sm" onClick={() => act(() => api('POST', `/api/sessions/${encodeURIComponent(hero.name)}/focus`), 'Opened in terminal')}>Answer in the terminal</button>
                   <span className="faint" style={{ fontSize: 12 }}>waiting {ago(need.createdAt)} · ShiftBoss never approves for you</span>
                 </div>
               </div>
@@ -472,7 +497,7 @@ export function CommandCenter() {
               ))}
             </div>
           </Card>
-        ) : <Card span={8}><Empty text="No Claude sessions found in herdr." /></Card>}
+        ) : <Card span={8}><Empty text="No Claude sessions found in the terminal." /></Card>}
 
         <div className="col" style={{ gridColumn: 'span 4', gap: 16 }}>
           <Card span={4} delay={80}>
@@ -550,7 +575,7 @@ export function SessionPage({ name }: { name: string }) {
     const id = setInterval(() => { api('GET', `/api/sessions/${encodeURIComponent(name)}/screen`).then((r) => setScreen(r.text)).catch(() => {}); }, 3000);
     return () => clearInterval(id);
   }, [showingScreen, name]);
-  if (!s) return <div className="page"><Hero eyebrow="Session" title={name} sub="Not running in herdr right now." /><a className="pill" href={href('roster')}>Back to roster</a></div>;
+  if (!s) return <div className="page"><Hero eyebrow="Session" title={name} sub="Not running in the terminal right now." /><a className="pill" href={href('roster')}>Back to roster</a></div>;
   const tasks = snap.tasks.filter((t) => t.session === s.name && t.stage >= 1 && t.stage <= 4);
   const current = tasks.find((t) => t.stage >= 2);
   const c = ctxColor(s.contextPct, th.warn, th.replace);
@@ -573,12 +598,12 @@ export function SessionPage({ name }: { name: string }) {
           </div>
           <h1 className="hero mono" style={{ letterSpacing: '-0.045em' }}>{s.name}</h1>
           <div className="row mono faint" style={{ gap: 20, fontSize: 12, flexWrap: 'wrap' }}>
-            <span>{s.model ?? 'model unknown'}</span><span>herdr {s.paneId}</span><span>{s.cwd}</span>{s.lane && <span>lane · {s.lane}</span>}
+            <span>{s.model ?? 'model unknown'}</span><span>pane {s.paneId}</span><span>{s.cwd}</span>{s.lane && <span>lane · {s.lane}</span>}
           </div>
         </div>
         <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
           <button type="button" className="pill" onClick={() => post('interrupt', {}, 'Interrupted ' + s.name)}>Interrupt</button>
-          <button type="button" className="pill" onClick={() => post('focus', {}, 'Opened in herdr')}>Open in herdr</button>
+          <button type="button" className="pill" onClick={() => post('focus', {}, 'Opened in terminal')}>Open in terminal</button>
           <button type="button" className="pill" onClick={() => act(async () => setScreen((await api('GET', `/api/sessions/${encodeURIComponent(s.name)}/screen`)).text), 'Screen loaded')}>Raw screen</button>
           <button type="button" className={'pill tour-replace' + (wear(s, th) === 'replace' && !replacingNow ? ' r' : '')} disabled={replacingNow} onClick={replace}>{replacingNow ? 'Replacing…' : 'Replace'}</button>
         </div>
@@ -611,7 +636,7 @@ export function SessionPage({ name }: { name: string }) {
             {screen ? <pre className="term" style={{ height: 460, margin: 0, padding: 18, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{screen}</pre> : <Lines s={s} n={60} height={460} stamps />}
             <form aria-label="Send a prompt" className="row" style={{ gap: 10, padding: 6, borderRadius: 999, border: '1px solid rgba(255,255,255,0.08)', background: '#070707' }} onSubmit={(e) => { e.preventDefault(); void send(); }}>
               <label htmlFor="prompt" className="faint" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden' }}>Prompt</label>
-              <input id="prompt" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={`Message ${s.name} · arrives in its herdr pane as your next prompt`}
+              <input id="prompt" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={`Message ${s.name} · arrives in its terminal pane as your next prompt`}
                 style={{ flex: 1, height: 40, padding: '0 16px', border: 'none', background: 'transparent', fontSize: 14, outline: 'none' }} />
               <button type="submit" className="pill w" disabled={!draft.trim()}>Send<Arrow dark /></button>
             </form>
@@ -657,7 +682,7 @@ export function Roster() {
   const grid = { display: 'grid', gridTemplateColumns: 'minmax(0,1.3fr) minmax(0,1.4fr) minmax(0,1.5fr) 130px 90px 110px 80px', gap: 16, alignItems: 'center' } as const;
   return (
     <div className="page">
-      <Hero eyebrow="Roster" title="Every session." sub={`${snap.sessions.length} in herdr right now.`}>
+      <Hero eyebrow="Roster" title="Every session." sub={`${snap.sessions.length} in the terminal right now.`}>
         <Seg label="Sort" value={sort} options={['Context', 'Cache', 'Name', 'Status'] as const} onChange={setSort} />
         <a className="pill" href={href('health')}>Health</a><a className="pill" href={href('overlap')}>Overlaps</a>
       </Hero>
@@ -674,7 +699,7 @@ export function Roster() {
             <span className="mono faint" style={{ fontSize: 12, textAlign: 'right' }}>{ago(s.lastActivity)}</span>
           </a>
         ))}
-        {!rows.length && <Empty text="No sessions found. Is herdr running?" />}
+        {!rows.length && <Empty text="No sessions found. Is the terminal running?" />}
       </div></section>
     </div>
   );

@@ -13,7 +13,7 @@ stage: 0 Inbox · 1 Queued · 2 In progress · 3 PR open · 4 On dev · 5 Live �
 
 type Outside = { sessionId: string; cwd: string; cwdExists: boolean; title: string | null; firstAsk: string | null; lastAt: string; sizeKB: number; recent: boolean; suggestedName: string };
 
-/** Sessions from plain Claude Code (CLI, TUI, the desktop app) that are not in herdr: reopen them there with their history. */
+/** Sessions from plain Claude Code (CLI, TUI, the desktop app) that are not in the terminal: reopen them there with their history. */
 export function BringIn() {
   const snap = useSnap()!;
   const [days, setDays] = useState<'1' | '3' | '7' | '14'>('3');
@@ -25,12 +25,12 @@ export function BringIn() {
   const bring = () => act(async () => {
     await api('POST', '/api/sessions/bring-in', { sessions: Object.entries(picked).map(([sessionId, name]) => ({ sessionId, name })) });
     setPicked({});
-  }, `Opening ${n} session${n === 1 ? '' : 's'} in herdr · each appears on Sessions when ready`);
+  }, `Opening ${n} session${n === 1 ? '' : 's'} in the terminal · each appears on Sessions when ready`);
   return (
     <>
       <span className="dim" style={{ fontSize: 14 }}>
-        Using Claude Code without herdr (the CLI, the TUI or the desktop app)? Every session keeps its history, so it can carry on inside herdr with nothing lost.
-        Pick the ones to bring in: each opens in its own herdr tab with <code className="mono">claude --resume</code>. Close the old window first, so two copies don't write the same history.
+        Using Claude Code outside ShiftBoss's terminal (the CLI, the TUI or the desktop app)? Every session keeps its history, so it can carry on inside the terminal with nothing lost.
+        Pick the ones to bring in: each opens in its own terminal tab with <code className="mono">claude --resume</code>. Close the old window first, so two copies don't write the same history.
       </span>
       <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
         <span className="faint" style={{ fontSize: 12 }}>Active in the last</span>
@@ -51,16 +51,16 @@ export function BringIn() {
                 {!o.cwdExists && <span style={{ fontSize: 12, color: C.faint }}>Its folder no longer exists.</span>}
               </div>
               {on
-                ? <input className="field mono" aria-label="Name in herdr" style={{ width: 220, height: 36, fontSize: 12 }} value={picked[o.sessionId]} onChange={(e) => setPicked({ ...picked, [o.sessionId]: e.target.value })} />
+                ? <input className="field mono" aria-label="Name in the terminal" style={{ width: 220, height: 36, fontSize: 12 }} value={picked[o.sessionId]} onChange={(e) => setPicked({ ...picked, [o.sessionId]: e.target.value })} />
                 : <span className="mono faint" style={{ fontSize: 12, width: 220, textAlign: 'right' }}>{o.suggestedName}</span>}
             </div>
           );
         })}
-        {rows?.length === 0 && <Empty text="No Claude sessions outside herdr in that time. Everything is already here." />}
+        {rows?.length === 0 && <Empty text="No Claude sessions outside the terminal in that time. Everything is already here." />}
       </div>
       <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
-        <button type="button" className="pill sm w" disabled={!n} onClick={() => void bring()}>Open {n || ''} in herdr</button>
-        <span className="faint" style={{ fontSize: 12 }}>A folder Claude has not opened in herdr before may ask "trust this folder?" in the new tab. Answer it there.</span>
+        <button type="button" className="pill sm w" disabled={!n} onClick={() => void bring()}>Open {n || ''} in the terminal</button>
+        <span className="faint" style={{ fontSize: 12 }}>A folder Claude has not opened in the terminal before may ask "trust this folder?" in the new tab. Answer it there.</span>
       </div>
     </>
   );
@@ -144,7 +144,7 @@ export function Welcome() {
           </form>
         </Step>
 
-        <Step n={4} title="Not on herdr yet? Bring your sessions in" state="optional">
+        <Step n={4} title="Not in the terminal yet? Bring your sessions in" state="optional">
           <BringIn />
         </Step>
 
@@ -165,13 +165,13 @@ export function Welcome() {
                 </label>
               );
             })}
-            {!workers.length && <Empty text="No sessions running in herdr yet. Start some, then come back." />}
+            {!workers.length && <Empty text="No sessions running in the terminal yet. Start some, then come back." />}
           </div>
           <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
             <button type="button" className="pill sm w" disabled={!chosen.length} onClick={() => void ask()}>Ask {chosen.length || ''} session{chosen.length === 1 ? '' : 's'}</button>
             <button type="button" className="pill sm" onClick={() => setPicked(workers.map((s) => s.name))}>Pick all</button>
             <button type="button" className="pill sm" onClick={() => setPicked([])}>Clear</button>
-            <span className="faint" style={{ fontSize: 12 }}>A busy session answers after its current step. Blocked ones answer once you unblock them in herdr.</span>
+            <span className="faint" style={{ fontSize: 12 }}>A busy session answers after its current step. Blocked ones answer once you unblock them in the terminal.</span>
           </div>
         </Step>
 

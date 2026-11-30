@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Approvals } from '../approvals';
-import { STAGES, type AuditEntry, type Need, type PromiseItem, type Task } from '../../shared/types';
+import { STAGES, type AuditEntry, type Need, type PromiseItem, type PromptChoice, type Task } from '../../shared/types';
 import { act, ago, agoText, api, Bar, C, Card, Dot, Empty, Hero, hhmm, href, Pick, Seg, toast, useSnap } from '../lib';
 import { AddLink, DirectionChip, NoSourceLink, SourceButton } from '../source';
 import { DateRange, FilterBar, inRange, Pager, Search, usePaged, type Range } from '../filters';
@@ -12,11 +12,83 @@ const kindColor = (k: Need['kind']) => (k === 'Production write' || k === 'Live 
 
 // ---------------------------------------------------------------- Needs you
 
+/**
+ * A Claude Code prompt ShiftBoss read from its own terminal: the prompt, what it is about, one button per choice. A
+ * choice that keeps allowing ("don't ask again") takes a second tap; a "no" may carry words, the free-text row needs
+ * them. ShiftBoss types the choice into that very prompt, or nothing if it changed meanwhile.
+ */
+function PromptBody({ n, onAnswered }: { n: Need; onAnswered?: () => void }) {
+  const p = n.prompt!;
+  const [busy, setBusy] = useState(false);
+  const [armed, setArmed] = useState<number | null>(null);
+  const [words, setWords] = useState<number | null>(null);
+  const [text, setText] = useState('');
+  useEffect(() => { setArmed(null); setWords(null); setText(''); }, [n.id]);
+  const send = async (c: PromptChoice, t?: string) => {
+    setBusy(true);
+    try {
+      const r = await api<{ typed?: boolean; changed?: boolean }>('POST', `/api/needs/${n.id}/answer`, { option: c.n, ...(t && t.trim() ? { text: t.trim() } : {}) });
+      toast(r.changed ? 'The prompt had changed in the terminal, so nothing was typed' : `Answered: ${c.label}`);
+      onAnswered?.();
+    } catch (e) { toast((e as Error).message); }
+    setBusy(false);
+  };
+  const tap = (c: PromptChoice) => {
+    if (c.kind === 'deny' || c.input) { setWords(words === c.n ? null : c.n); setArmed(null); return; }
+    if (c.kind === 'allow_always' && armed !== c.n) { setArmed(c.n); setWords(null); return; }
+    void send(c);
+  };
+  const open = async () => { setBusy(true); await act(() => api('POST', `/api/needs/${n.id}/answer`, { answer: 'Open in terminal' }), 'Opened in terminal'); setBusy(false); };
+  const withWords = p.choices.find((c) => c.n === words);
+  return (
+    <>
+      <div className="row" style={{ gap: 12, flexWrap: 'wrap' }}>
+        <span className="eyebrow" style={{ borderColor: C.amber, color: C.amber }}>{p.type === 'question' ? 'Question' : 'Permission'}</span>
+        <span className="mono dim" style={{ fontSize: 12 }}>{n.session ?? 'a session'}{p.title ? ' · ' + p.title : ''}</span>
+        <span className="mono faint" style={{ fontSize: 12, marginLeft: 'auto' }}>waiting {ago(n.createdAt)}</span>
+      </div>
+      <h2 style={{ fontSize: 28, lineHeight: 1.2, overflowWrap: 'anywhere' }}>{p.question}</h2>
+      {p.detail && <pre className="mono well" style={{ margin: 0, padding: '14px 16px', fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{p.detail}</pre>}
+      <div className="col" style={{ gap: 8 }}>
+        {p.choices.map((c) => (
+          <button key={c.n} type="button" className={'pill' + (c.kind === 'allow' && c.n === 1 ? ' w' : '')} disabled={busy} onClick={() => tap(c)}
+            style={{ justifyContent: 'flex-start', textAlign: 'left', whiteSpace: 'normal', overflowWrap: 'anywhere', height: 'auto', padding: '8px 14px' }}>
+            {c.n}. {armed === c.n ? `${c.label} · tap again to confirm` : c.label}
+            {c.description && <span className="faint" style={{ display: 'block', fontSize: 12 }}>{c.description}</span>}
+          </button>
+        ))}
+      </div>
+      {withWords && (
+        <form className="col" style={{ gap: 8 }} onSubmit={(e) => { e.preventDefault(); if (withWords.input && !text.trim()) return; void send(withWords, text); }}>
+          <label className="dim" style={{ fontSize: 13 }}>
+            {withWords.input ? 'Your answer' : 'What Claude should do instead (optional)'}
+            <textarea value={text} onChange={(e) => setText(e.target.value)} rows={3} maxLength={2000} style={{ display: 'block', width: '100%', marginTop: 6 }} />
+          </label>
+          <div className="row" style={{ gap: 8 }}>
+            <button type="submit" className="pill w" disabled={busy || (withWords.input && !text.trim())}>Send: {withWords.label}</button>
+            <button type="button" className="pill" disabled={busy} onClick={() => setWords(null)}>Cancel</button>
+          </div>
+        </form>
+      )}
+      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+        <button type="button" className="pill sm" disabled={busy} onClick={() => void open()}>Open in terminal</button>
+        {n.taskId && <a className="pill sm" href={href('task', n.taskId)} style={{ marginLeft: 'auto' }}>Task {n.taskId}</a>}
+      </div>
+      <span className="faint" style={{ fontSize: 12 }}>Only you answer this, here or in the terminal: never a session. ShiftBoss types your choice into this very prompt, once, and types nothing if the prompt changed.</span>
+    </>
+  );
+}
+
 function NeedBody({ n, onAnswered }: { n: Need; onAnswered?: () => void }) {
+  if (n.auto && n.prompt?.remote && !n.prompt.multi) return <PromptBody n={n} onAnswered={onAnswered} />;
+  return <PlainNeedBody n={n} onAnswered={onAnswered} />;
+}
+
+function PlainNeedBody({ n, onAnswered }: { n: Need; onAnswered?: () => void }) {
   const [busy, setBusy] = useState(false);
   const answer = async (a: string) => {
     setBusy(true);
-    if (n.auto) await act(() => api('POST', `/api/needs/${n.id}/answer`, { answer: a }), 'Opened in herdr');
+    if (n.auto) await act(() => api('POST', `/api/needs/${n.id}/answer`, { answer: a }), 'Opened in terminal');
     else {
       try {
         await api('POST', `/api/needs/${n.id}/answer`, { answer: a });
@@ -43,7 +115,8 @@ function NeedBody({ n, onAnswered }: { n: Need; onAnswered?: () => void }) {
         ))}
         {n.taskId && <a className="pill sm" href={href('task', n.taskId)} style={{ marginLeft: 'auto' }}>Task {n.taskId}</a>}
       </div>
-      {n.auto && <span className="faint" style={{ fontSize: 12 }}>This is a permission prompt in {n.session ?? 'a session'}. ShiftBoss never approves for you: it only brings the pane forward so you can answer it in herdr.</span>}
+      {n.auto && n.prompt?.question && <p style={{ margin: 0, fontSize: 15, overflowWrap: 'anywhere' }}>{n.prompt.question}</p>}
+      {n.auto && <span className="faint" style={{ fontSize: 12 }}>This prompt in {n.session ?? 'a session'} is answered in the terminal{n.prompt?.multi ? ' (it takes several choices)' : ''}. This button brings the pane forward.</span>}
     </>
   );
 }
@@ -130,7 +203,7 @@ export function NeedsYou() {
               <div key={n.id} className="col" style={{ gap: 4 }}>
                 <span className="ellipsis" style={{ fontSize: 13 }}>{n.title}</span>
                 <span className="row mono" style={{ fontSize: 12, gap: 8 }}>
-                  <span style={{ color: C.green }}>{n.answer}</span><span className="faint">· {hhmm(n.answeredAt)} · {n.auto ? 'in herdr' : n.sentAt ? (n.session ? 'sent' : 'recorded') : n.session && !snap.sessions.some((x) => x.name === n.session) ? `waiting for ${n.session}` : 'sending…'}</span>
+                  <span style={{ color: C.green }}>{n.answer}</span><span className="faint">· {hhmm(n.answeredAt)} · {n.auto ? 'in the terminal' : n.sentAt ? (n.session ? 'sent' : 'recorded') : n.session && !snap.sessions.some((x) => x.name === n.session) ? `waiting for ${n.session}` : 'sending…'}</span>
                   {!n.auto && <button type="button" className="pill xs" style={{ marginLeft: 'auto' }} onClick={() => void undoNeed(n.id)}
                     title={n.sentAt ? 'Opens it again and tells the session to ignore your answer' : 'Not sent yet: takes it back quietly'}>{n.sentAt ? 'Reopen' : 'Undo'}</button>}
                 </span>

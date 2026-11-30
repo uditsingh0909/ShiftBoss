@@ -12,7 +12,7 @@ const TOURS: Record<string, TourStep[]> = {
     { sel: '.side, .topbar', title: 'Every screen in one place', text: 'The menu on the left lists every screen, with a count of what waits on each: red needs you now. On a phone it opens from the menu button. Ctrl+K searches pages, sessions and tasks.' },
     { sel: '[aria-label="Needs attention"]', title: 'What needs you', text: 'Decisions, stuck or looping sessions, overlaps, due promises and a silent intake, worst first. Arrows step through them.' },
     { sel: '.tour-lead', title: 'Your lead session', text: 'Always the session named in Settings, with its live output. A replacement called name-v2 takes over this card by itself.' },
-    { sel: '.tour-quick', title: 'Start work', text: 'File a task, or start a new Claude Code session in its own herdr tab.' },
+    { sel: '.tour-quick', title: 'Start work', text: 'File a task, or start a new Claude Code session in its own terminal tab.' },
     { sel: '.tour-intake', title: 'The intake', text: 'Reads Slack and Gmail for you. Check now runs a pass; pause it overnight and catch up in the morning.' },
   ],
   tasks: [
@@ -36,7 +36,7 @@ const TOURS: Record<string, TourStep[]> = {
     { sel: '[aria-label="Filter"]', title: 'Every message it read', text: 'Filed became a task, To lead needs a person, Dropped was FYI. Each row links back to Slack or Gmail.' },
   ],
   session: [
-    { sel: 'form[aria-label="Send a prompt"]', title: 'Talk to it', text: 'Sends a prompt to this session in herdr, as if you typed it there.' },
+    { sel: 'form[aria-label="Send a prompt"]', title: 'Talk to it', text: 'Sends a prompt to this session in the terminal, as if you typed it there.' },
     { sel: '.tour-replace', title: 'Before it fills up', text: 'Replace asks it to write a handoff, then starts a fresh session that reads it and takes over its tasks. The old one stays open for you to close.' },
   ],
   settings: [

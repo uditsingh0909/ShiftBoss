@@ -21,6 +21,6 @@ if (!target) throw new Error('No Bun target for ' + triple);
 
 const ext = triple.includes('windows') ? '.exe' : '';
 const outfile = join(import.meta.dir, '..', 'src-tauri', 'binaries', `shiftboss-server-${triple}${ext}`);
-const proc = Bun.spawn(['bun', 'build', '--compile', '--minify', `--target=${target}`, join(import.meta.dir, '..', '..', 'server', 'index.ts'), '--outfile', outfile], { stdout: 'inherit', stderr: 'inherit' });
+const proc = Bun.spawn(['bun', 'build', '--compile', '--minify', `--target=${target}`, join(import.meta.dir, '..', '..', 'server', 'entry.ts'), '--outfile', outfile], { stdout: 'inherit', stderr: 'inherit' });
 if ((await proc.exited) !== 0) process.exit(1);
 console.log('server sidecar →', outfile);

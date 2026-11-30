@@ -5,7 +5,7 @@ import { Engine, herdrBackoffMs } from '../server/engine';
 import { makeApi } from '../server/api';
 import { SnapshotFrames, SnapshotHub } from '../server/stream';
 import { loadConfig } from '../server/config';
-import { nameOf, PaneBlockedError, parseAgentList, promptText, refuseKeys } from '../server/herdr';
+import { nameOf, PaneBlockedError, promptText, refuseKeys } from '../server/terminal/driver';
 import { privateDataDir } from '../shared/port';
 import { onboardingPrompt, ownerRules } from '../server/onboarding';
 import { buildReport } from '../server/report';
@@ -151,20 +151,6 @@ describe('store', () => {
   });
 });
 
-describe('herdr', () => {
-  test('keeps only claude panes in the workspace', () => {
-    const json = JSON.stringify({ result: { agents: [
-      { agent: 'claude', agent_status: 'idle', cwd: 'D:\\', focused: false, pane_id: 'w5:p1', terminal_title_stripped: 'billing', workspace_id: 'w5' },
-      { agent: 'claude', agent_status: 'idle', cwd: 'D:\\', focused: false, pane_id: 'w6:p1', terminal_title_stripped: 'other', workspace_id: 'w6' },
-      { agent: 'shell', agent_status: 'idle', cwd: 'D:\\', focused: false, pane_id: 'w5:p2', workspace_id: 'w5' },
-    ] } });
-    const a = parseAgentList(json, 'w5');
-    expect(a.map(nameOf)).toEqual(['billing']);
-    expect(parseAgentList(json, '').length).toBe(2);
-    expect(nameOf({ ...a[0], name: 'intake', terminal_title_stripped: 'Rename intake' })).toBe('intake');
-  });
-});
-
 describe('status line footer', () => {
   test('reads context, 5h and 7d', () => {
     const f = parseFooter('  someone@example.com | Opus 5.5 | ctx 16% | 5h 9% (4h 2m) | 7d 41% (3d 2h)')!;
@@ -291,7 +277,7 @@ describe('fixes from the terminal work (prompts, keys, shell commands, answers, 
     const store = mem();
     const sent: string[] = [];
     const e = new Engine(loadConfig(), store, { prompt: async (_p: string, text: string) => { sent.push(text); } } as any);
-    e.herdrOk = true;
+    e.terminalOk = true;
     e.sessions = [session({ name: 'worker', status: 'blocked' })];
     const n = store.addNeed({ kind: 'Decision', title: 'Ship it?', answers: ['Yes', 'No'], session: 'worker' });
     store.answerNeed(n.id, 'Yes');
@@ -462,7 +448,7 @@ describe('audit fixes', () => {
     store.addTask({ title: 'One' });
     expect(store.writeCount()).toBeGreaterThan(n);
   });
-  test('herdr down: back off up to 30 s and log the outage once', async () => {
+  test('terminal down: back off up to 30 s and log the outage once', async () => {
     expect([0, 1, 2, 3, 4, 5, 9].map((f) => herdrBackoffMs(f, 2000))).toEqual([0, 2000, 4000, 8000, 16000, 30000, 30000]);
     let calls = 0, up = false;
     const herdr = { list: async () => { calls++; if (!up) throw new Error('herdr: not found'); return []; } };
@@ -470,18 +456,18 @@ describe('audit fixes', () => {
     await e.tick();
     await e.tick(); // inside the backoff: herdr is not asked again
     expect(calls).toBe(1);
-    expect(e.herdrOk).toBe(false);
-    (e as any).herdrRetryAt = 0;
+    expect(e.terminalOk).toBe(false);
+    (e as any).terminalRetryAt = 0;
     await e.tick();
     expect(calls).toBe(2);
     up = true;
-    (e as any).herdrRetryAt = 0;
+    (e as any).terminalRetryAt = 0;
     await e.tick();
-    expect(e.herdrOk).toBe(true);
-    const herdrFeed = (e as any).feed.filter((f: any) => f.who === 'herdr').map((f: any) => f.text);
-    expect(herdrFeed.length).toBe(2);
-    expect(herdrFeed[0]).toBe('answering again');
-    expect(herdrFeed[1]).toContain('not answering');
+    expect(e.terminalOk).toBe(true);
+    const feed = (e as any).feed.filter((f: any) => f.who === 'terminal').map((f: any) => f.text);
+    expect(feed.length).toBe(2);
+    expect(feed[0]).toBe('the terminal is answering again');
+    expect(feed[1]).toContain('not answering');
   });
   test('stored PRs that are not finished stay on the GitHub check list', () => {
     const s = mem();
@@ -511,7 +497,7 @@ describe('audit fixes', () => {
     let finish!: () => void;
     const herdr = { prompt: async (_p: string, text: string) => { sent.push(text); if (sent.length === 1) await new Promise<void>((r) => (finish = r)); } };
     const e = new Engine(loadConfig(), store, herdr as any);
-    e.herdrOk = true;
+    e.terminalOk = true;
     e.sessions = [session({ name: 'worker', status: 'idle' })];
     const n = store.addNeed({ kind: 'Decision', title: 'Ship it?', answers: ['Yes', 'No'], session: 'worker' });
     store.answerNeed(n.id, 'Yes');
@@ -707,10 +693,10 @@ describe('browser notifications', () => {
     const got = newNotifications(a, b, undefined);
     expect(got.map((x) => x.kind).sort()).toEqual(['monitor', 'overlap', 'stuck']);
     expect(got.find((x) => x.kind === 'stuck')!.route).toBe('/session/w1');
-    expect(notifyItems(snapOf(s, { herdrOk: true })).length).toBe(0); // no monitors field: skipped
+    expect(notifyItems(snapOf(s, { terminalOk: true })).length).toBe(0); // no monitors field: skipped
     const n = s.addNeed({ kind: 'Decision', title: 'Q', answers: ['Yes'] });
     s.answerNeed(n.id, 'Yes');
-    expect(notifyItems(snapOf(s, { herdrOk: true }))).toEqual([]);
+    expect(notifyItems(snapOf(s, { terminalOk: true }))).toEqual([]);
   });
   test('everything else notifies once, when it changes: finished turns, tasks, releases, monitors, limits, herdr', () => {
     const s = mem();
@@ -720,14 +706,14 @@ describe('browser notifications', () => {
       sessions: [sess('working', '2026-01-01T10:00:00Z')],
       tasks: [{ id: 'T-1', title: 'Fix', stage: 2, requester: 'Sam', source: 'Slack', session: 'w1' }],
       releases: { envs: [{ name: 'dev', url: 'u', version: 'v1', ok: true, checkedAt: null }], merged: [], freeze: null },
-      monitors: [mon({})], limits: { fiveHourPct: 50, weeklyPct: 10, fiveHourTokens: 0, weeklyTokens: 0, estimate: false }, herdrOk: true,
+      monitors: [mon({})], limits: { fiveHourPct: 50, weeklyPct: 10, fiveHourTokens: 0, weeklyTokens: 0, estimate: false }, terminalOk: true,
     });
     const b = snapOf(s, {
       sessions: [sess('done', '2026-01-01T10:05:00Z')],
       tasks: [{ id: 'T-1', title: 'Fix', stage: 3, requester: 'Sam', source: 'Slack', session: 'w1' }, { id: 'T-2', title: 'New ask', stage: 0, requester: 'Sam', source: 'Slack', session: null }],
       releases: { envs: [{ name: 'dev', url: 'u', version: 'v2', ok: true, checkedAt: null }], merged: [{ number: 5, title: 'Fix', author: 'Sam', mergedAt: '', url: '' }], freeze: null },
       monitors: [mon({ lastCheckAt: '2026-01-01T10:04:00Z', lastVerdict: 'ok', lastSummary: 'Fine' })],
-      limits: { fiveHourPct: 82, weeklyPct: 10, fiveHourTokens: 0, weeklyTokens: 0, estimate: false }, herdrOk: false, herdrError: 'not running',
+      limits: { fiveHourPct: 82, weeklyPct: 10, fiveHourTokens: 0, weeklyTokens: 0, estimate: false }, terminalOk: false, terminalError: 'not running',
     });
     const got = newNotifications(a, b, undefined);
     expect(got.map((x) => x.kind).sort()).toEqual(['finished', 'limits', 'monitorReport', 'releases', 'releases', 'system', 'tasks', 'tasks']);
@@ -759,7 +745,7 @@ describe('a new session for a task', () => {
     const store = mem();
     store.saveSettings({ ...store.settings(), mode: 'auto' });
     const spawned: any[] = [], prompted: string[] = [];
-    const herdr = { spawnClaude: async (o: any) => { spawned.push(o); return 'p-new'; }, prompt: async (_p: string, t: string) => { prompted.push(t); } };
+    const herdr = { spawnAgent: async (o: any) => { spawned.push(o); return 'p-new'; }, prompt: async (_p: string, t: string) => { prompted.push(t); } };
     const e = new Engine(loadConfig(), store, herdr as any);
     e.sessions = [session({ name: 'lead', cwd: tmpdir() })];
     const handle = makeApi(e);
@@ -865,7 +851,7 @@ describe('slack bot', () => {
     await n.connect('xoxb-1234567890-abcdef');
     s.saveSettings(mergeSettings(s.settings(), { slack: { dm: { on: true, userId: 'U9', label: 'Sam' }, channel: { on: true, id: 'C1', name: 'alerts' }, ...over } }));
     const e = new Engine(loadConfig(), s, { prompt: async () => {} } as any);
-    const snap = (x: Record<string, unknown> = {}) => ({ ...e.snapshot(), herdrOk: true, ...x }) as any;
+    const snap = (x: Record<string, unknown> = {}) => ({ ...e.snapshot(), terminalOk: true, ...x }) as any;
     return { s, n, calls, logs, snap };
   };
   const posts = (calls: { method: string; args: Record<string, string> }[]) => calls.filter((c) => c.method === 'chat.postMessage').map((c) => c.args);
@@ -1376,7 +1362,7 @@ describe('monitors', () => {
     let fail = false;
     const herdr = { prompt: async (_p: string, t: string) => { if (fail) throw new Error('herdr hiccup'); sent.push(t); } };
     const e = new Engine(loadConfig(), store, herdr as any);
-    e.herdrOk = true;
+    e.terminalOk = true;
     const a = store.addMonitor({ title: 'Store A', prompt: 'look', durationDays: 1, intervalHours: 6, links: { pr: 'https://github.com/acme/api/pull/1' } });
     store.addMonitor({ title: 'Store B', prompt: 'look', durationDays: 1, intervalHours: 6 });
     e.sessions = [session({ name: 'monitor', status: 'blocked' })];
@@ -1411,7 +1397,7 @@ describe('monitors', () => {
     store.saveSettings({ ...store.settings(), mode: 'auto', leadSession: 'lead' });
     const sent: { pane: string; text: string }[] = [];
     const e = new Engine(loadConfig(), store, { prompt: async (pane: string, text: string) => { sent.push({ pane, text }); } } as any);
-    e.herdrOk = true;
+    e.terminalOk = true;
     const m = store.addMonitor({ title: 'Store A', prompt: 'texts send', durationDays: 3, intervalHours: 6, informLead: true, links: { pr: 'https://github.com/acme/api/pull/1' } });
     const quiet = store.addMonitor({ title: 'Store B', prompt: 'look', durationDays: 3, intervalHours: 6 });
     expect(store.getMonitor(quiet.id).informLead).toBe(false); // the store default; the API defaults new ones to true
@@ -1446,7 +1432,7 @@ describe('monitors', () => {
     store.saveSettings({ ...store.settings(), mode: 'auto', closeOldAfterMin: 30 });
     const closed: string[] = [];
     const e = new Engine(loadConfig(), store, { close: async (pane: string) => { closed.push(pane); } } as any);
-    e.herdrOk = true;
+    e.terminalOk = true;
     const r = store.addReplacement({ oldName: 'intake', newName: 'intake-v2', cwd: '/x', model: null, handoffPath: '/x/h.md', sessionId: null, transcriptPath: null });
     const T = Date.now();
     store.updateReplacement(r.id, { state: 'done', promptedAt: new Date(T).toISOString() });
@@ -1516,7 +1502,7 @@ describe('monitors', () => {
     store.saveSettings({ ...store.settings(), mode: 'auto', closeOldAfterMin: 30 });
     const closed: string[] = [];
     const e = new Engine(loadConfig(), store, { close: async (pane: string) => { closed.push(pane); } } as any);
-    e.herdrOk = true;
+    e.terminalOk = true;
     const r = store.addReplacement({ oldName: 'web', newName: 'web-v2', cwd: '/x', model: null, handoffPath: '/x/h.md', sessionId: null, transcriptPath: null });
     const T = Date.now();
     store.updateReplacement(r.id, { state: 'done', promptedAt: new Date(T).toISOString() });
@@ -1545,7 +1531,7 @@ describe('monitor checks go through the gate', () => {
     const store = mem();
     const sent: string[] = [];
     const e = new Engine(loadConfig(), store, { prompt: async (_p: string, t: string) => { sent.push(t); } } as any);
-    e.herdrOk = true;
+    e.terminalOk = true;
     e.sessions = [session({ name: 'monitor', status: 'idle' })];
     store.addMonitor({ title: 'Store A', prompt: 'look', durationDays: 1, intervalHours: 6 });
     await e.runMonitors();
