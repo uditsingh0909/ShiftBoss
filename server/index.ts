@@ -6,6 +6,7 @@ import { Engine } from './engine';
 import { Herdr } from './herdr';
 import { checkRequest } from './guard';
 import { Updater } from './update';
+import { privateDataDir } from '../shared/port';
 
 // One bad poll must never take the whole control room down: log it and keep serving.
 process.on('unhandledRejection', (e) => console.error(new Date().toISOString(), 'unhandled rejection:', e));
@@ -13,6 +14,7 @@ process.on('uncaughtException', (e) => console.error(new Date().toISOString(), '
 
 const cfg = loadConfig();
 const store = new Store(cfg.dataDir);
+privateDataDir(cfg.dataDir); // after the database exists, so its files are covered too
 const engine = new Engine(cfg, store, new Herdr(cfg.herdrBin));
 const api = makeApi(engine);
 const linked = store.linkOrphanPromises(); // older promises predate the one-task-per-promise rule

@@ -64,6 +64,18 @@ export function applyLine(st: TranscriptState, raw: string) {
   const at = Number.isFinite(ts) ? ts : null;
   if (at) st.lastActivity = Math.max(st.lastActivity ?? 0, at);
   if (d.type === 'pr-link' && d.prUrl && !st.prUrls.includes(d.prUrl)) st.prUrls.push(d.prUrl);
+  // A message typed while Claude Code is in the middle of a turn is not a user line: it is handed to the running turn
+  // as an attachment (a queued command). A chat message that arrives while the lead is busy comes this way, and the
+  // lead answers it in the same turn: it opens a chat turn exactly as a user line would.
+  if (d.type === 'attachment' && d.attachment?.type === 'queued_command' && typeof d.attachment.prompt === 'string' && !d.isSidechain) {
+    const t = d.attachment.prompt.trim();
+    if (t && !t.startsWith('<')) {
+      st.chatOpen = t.startsWith(CHAT_MARK);
+      if (st.chatOpen) st.chat.push({ key: 'q:' + (d.uuid ?? at ?? Date.now()), at: at ?? Date.now(), role: 'you', text: t.slice(CHAT_MARK.length).trim() });
+      if (st.chat.length > 200) st.chat.splice(0, st.chat.length - 200);
+    }
+    return;
+  }
   const m = d.message;
   if (d.type === 'assistant' && m && typeof m === 'object') {
     if (m.model && !String(m.model).startsWith('<')) st.model = m.model;

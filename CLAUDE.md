@@ -10,9 +10,9 @@ polls herdr, the session transcripts and the status line every 2 s, keeps tasks 
 in SQLite, and streams a live snapshot to a React UI over server-sent events. Sessions report into it
 through MCP tools or the `shiftboss` CLI, both thin clients of the same local HTTP API.
 
-Planned next (not built): a hosted version — an outbound-only agent per machine, a cloud with accounts
-and passkeys, `shiftboss login` via the OAuth device flow, a phone app, and an alert ladder
-(push → Telegram → alarm → call). Until that work starts, keep everything single-machine and local.
+ShiftBoss is the free, open-source edition: single-machine and local, no account, no cloud. Keep it that way.
+`test/open-core.test.ts` fails on an import of a module of the paid product, on its cloud protocol, and on its name
+anywhere but the one upgrade section in the README.
 
 ## Layout
 
