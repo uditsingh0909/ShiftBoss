@@ -3,7 +3,8 @@ import { makeApi } from './api';
 import { loadConfig } from './config';
 import { Store } from './db';
 import { Engine } from './engine';
-import { Herdr } from './herdr';
+import { createDriver, herdrMissingNote, listNamed, stubTerminal } from './terminal/driver';
+import { HostUpdater } from './hostupdate';
 import { checkRequest } from './guard';
 import { Updater } from './update';
 import { privateDataDir } from '../shared/port';
@@ -15,7 +16,18 @@ process.on('uncaughtException', (e) => console.error(new Date().toISOString(), '
 const cfg = loadConfig();
 const store = new Store(cfg.dataDir);
 privateDataDir(cfg.dataDir); // after the database exists, so its files are covered too
-const engine = new Engine(cfg, store, new Herdr(cfg.herdrBin));
+const engine = new Engine(cfg, store, createDriver(cfg));
+// herdr in use here but not reachable from this process: its sessions would be missing without a word.
+const herdrNote = herdrMissingNote(cfg);
+if (herdrNote) { console.warn('shiftboss: ' + herdrNote); engine.pushFeed('shiftboss', herdrNote); }
+// After a restart of the computer: the terminal's tabs come back, and the sessions that ran in them resume, without
+// anyone opening anything ("terminalRestore": false in the config turns it off).
+if (cfg.terminalRestore !== false) {
+  void engine.terminal.restore?.().then(
+    (n) => { if (n) engine.pushFeed('terminal', `ShiftBoss's terminal is back: ${n} pane${n === 1 ? '' : 's'} from before the restart, and the Claude Code sessions that ran in them are resuming`); },
+    (e) => engine.pushFeed('terminal', "ShiftBoss's terminal could not bring its tabs back: " + (e as Error).message.slice(0, 200)),
+  );
+}
 const api = makeApi(engine);
 const linked = store.linkOrphanPromises(); // older promises predate the one-task-per-promise rule
 if (linked) console.log(`Filed ${linked} task(s) for promises that had none`);
@@ -30,6 +42,25 @@ const autoCheck = async () => { await updater.check(store.settings().autoUpdate 
 setTimeout(() => void autoCheck(), 60_000);
 setInterval(() => void autoCheck(), 30 * 60_000);
 engine.updater = updater;
+
+// The terminal itself (server/hostupdate.ts): a host started by an older ShiftBoss is handed over to this version's
+// once every session in it is idle, the main terminal and each named one on its own. Shortly after the start, then
+// every minute. Not with the test-only stub terminal.
+if (!stubTerminal()) {
+  const hostUpdater = new HostUpdater({
+    terminals: () => [
+      { name: null, driver: engine.terminal },
+      ...listNamed(cfg.dataDir).filter((n) => !n.main && n.running).flatMap((n) => { const d = engine.terminal.namedDriver?.(n.name); return d ? [{ name: n.name, driver: d }] : []; }),
+    ],
+    enabled: () => store.settings().autoHostUpdate !== false,
+    busy: () => engine.busyReason({ self: true }),
+    hold: (fn) => engine.holdTerminal(fn),
+    log: (t) => engine.pushFeed('terminal', t),
+  });
+  engine.terminalUpdateStatus = () => hostUpdater.status;
+  engine.terminalUpdater = hostUpdater;
+  hostUpdater.start(() => engine.emit());
+}
 
 // If the port is taken (an old copy still shutting down), exit so scripts/run.sh retries in 3 s.
 // The uncaughtException handler above would otherwise keep this process alive with no server.

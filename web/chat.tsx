@@ -1,4 +1,4 @@
-// The lead chat: a side panel on every page (and the Floor). Your message goes into the lead's herdr pane, marked as a
+// The lead chat: a side panel on every page (and the Floor). Your message goes into the lead's terminal pane, marked as a
 // chat message; its reply is read back from its local transcript. Cron check-ins and peer messages stay out.
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { resolveLead, clockTime, type ChatMsg } from '../shared/types';
@@ -19,7 +19,7 @@ function useChatOpen(): [boolean, (v: boolean) => void] {
 }
 
 const STATUS: Record<string, [string, string]> = {
-  working: ['working', C.fg], idle: ['idle', C.green], done: ['idle', C.green], blocked: ['waiting on a prompt in herdr', C.red], unknown: ['unknown', C.faint], lost: ['not running', C.red],
+  working: ['working', C.fg], idle: ['idle', C.green], done: ['idle', C.green], blocked: ['waiting on a prompt in the terminal', C.red], unknown: ['unknown', C.faint], lost: ['not running', C.red],
 };
 
 /** The newest reply as it stands (id and length), so a reply that keeps growing counts as new again. */
@@ -103,7 +103,7 @@ export function LeadChat() {
           {!chat.length && (
             <div className="lc-empty">
               <b>Ask the lead anything.</b>
-              <span>Your message goes straight into its herdr pane. Its reply shows up here as it writes it. Its own check-ins and messages from other sessions stay out of this chat.</span>
+              <span>Your message goes straight into its terminal pane. Its reply shows up here as it writes it. Its own check-ins and messages from other sessions stay out of this chat.</span>
               <div className="col" style={{ gap: 6, marginTop: 6 }}>
                 {['What is everyone working on?', 'Anything blocked or waiting on me?', 'What shipped today?'].map((q) => (
                   <button key={q} type="button" className="lc-suggest" onClick={() => { setText(q); box.current?.focus(); }}>{q}</button>

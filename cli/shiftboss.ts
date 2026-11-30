@@ -30,6 +30,8 @@ const HELP = `shiftboss: tell ShiftBoss what happened
   shiftboss monitor list
   shiftboss monitor report <id> ok|warn|bad|error "<one-line summary>" [--details TEXT] [--link URL]
   shiftboss status
+  shiftboss terminal ls | stop | update [--now] | check | move [name...] [--all]   the built-in terminal (shiftboss terminal help)
+  shiftboss attach <name>                          look at and type into one session (Ctrl+\\ detaches)
   shiftboss instructions                        show the owner's way of working
   shiftboss instructions add "<rule>"            add one rule
   shiftboss instructions set "<text>" | --file F  replace them (undo: shiftboss instructions undo)
@@ -42,8 +44,8 @@ Setup and onboarding (the same steps as the Get started screen, which updates li
   shiftboss setup backfill <1|2|3|7|14>           send the intake back that many days
   shiftboss setup done                            mark setup finished
   shiftboss session spawn <name> --cwd DIR [--model sonnet|opus|haiku] [--prompt TEXT]
-  shiftboss session outside [--days N]             Claude sessions not in herdr (CLI, TUI, desktop app)
-  shiftboss session bring-in <session-id> [--name N]   reopen one in herdr with its history (claude --resume)
+  shiftboss session outside [--days N]             Claude sessions not in the terminal (CLI, TUI, desktop app)
+  shiftboss session bring-in <session-id> [--name N]   reopen one in the terminal with its history (claude --resume)
   shiftboss session spawn-many <file.json>       start up to 20, one after another:
                                                  [{ "name", "cwd", "model"?, "prompt"? }, …] (or { "sessions": [...] })
   shiftboss session replace <name...>            handoff, then a fresh <name>-vN takes over its tasks
@@ -76,7 +78,7 @@ Everything you can do in ShiftBoss, from the command line:
   shiftboss sessions                              every session: status, context, task
   shiftboss session prompt <name> "<text>"        send a prompt (goes through the mode)
   shiftboss session interrupt <name>              Esc (refused while it waits on a permission prompt)
-  shiftboss session tidy                          regroup herdr tabs (Sessions per tab), nothing restarts
+  shiftboss session tidy                          regroup terminal tabs (Sessions per tab), nothing restarts
   shiftboss session screen <name>                 what its terminal shows now
   shiftboss session lane <name> "<lane>" [--slots N]
   shiftboss session cancel-replace <id>
@@ -96,7 +98,7 @@ Everything you can do in ShiftBoss, from the command line:
   did it on their behalf. Without it, the owner's decisions are refused.
 `;
 
-const BOOL = new Set(['as-owner', 'all', 'check', 'json', 'review', 'drop', 'hold', 'resume', 'open', 'from-now']);
+const BOOL = new Set(['as-owner', 'all', 'check', 'json', 'review', 'drop', 'hold', 'resume', 'open', 'from-now', 'dry-run', 'now', 'force', 'forget', 'help']);
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -118,10 +120,11 @@ function parse(argv: string[]) {
 let asOwner = false;
 let onBehalf = false; // --as-owner: a session doing what the owner asked; the feed names it
 let setupCall = false; // setup commands: the owner's only until setup is finished
-async function call(method: string, path: string, body?: unknown) {
+/** `owner`: the owner at their own keyboard (not a session), for the few commands that are theirs alone. */
+async function call(method: string, path: string, body?: unknown, owner = false) {
   let res: Response;
   const by = setupCall ? 'setup' : process.env.SHIFTBOSS_SESSION || 'a session';
-  const headers: Record<string, string> = { 'content-type': 'application/json', 'x-shiftboss': '1', ...(asOwner ? { 'x-shiftboss-actor': 'owner', ...(onBehalf ? { 'x-shiftboss-by': by } : {}) } : {}) };
+  const headers: Record<string, string> = { 'content-type': 'application/json', 'x-shiftboss': '1', ...(owner ? { 'x-shiftboss-actor': 'owner' } : asOwner ? { 'x-shiftboss-actor': 'owner', ...(onBehalf ? { 'x-shiftboss-by': by } : {}) } : {}) };
   const withBy = body && typeof body === 'object' && !Array.isArray(body) ? { by: process.env.SHIFTBOSS_SESSION || undefined, ...body } : body;
   try {
     res = await fetch(BASE + path, { method, headers, body: withBy ? JSON.stringify(withBy) : undefined });
@@ -142,6 +145,11 @@ async function main() {
   const STAGE_N: Record<string, number> = { inbox: 0, queued: 1, progress: 2, pr: 3, dev: 4, live: 5, told: 6 };
   const STAGE_W = ['inbox', 'queued', 'progress', 'pr', 'dev', 'live', 'told'];
   switch (cmd) {
+    case 'attach': case 'terminal': case 'terminals': {
+      const { terminalCommand } = await import('./terminal');
+      process.exitCode = await terminalCommand(cmd, pos.slice(1), flags, call);
+      return;
+    }
     case 'tasks': {
       const s = await call('GET', '/api/snapshot');
       const rows = s.tasks.filter((t: any) => (flags.stage ? t.stage === STAGE_N[flags.stage] : t.stage < 6) && (!flags.session || t.session === flags.session));
@@ -355,7 +363,7 @@ async function main() {
       if (sub === 'status' || !sub) {
         if ('json' in flags || pos.includes('--json')) return console.log(JSON.stringify(o, null, 2));
         const tick = (b: boolean) => (b ? '[x]' : '[ ]');
-        console.log(`ShiftBoss on port ${o.setup.port}, owner ${o.owner}${o.herdrOk ? '' : `  (herdr not answering: ${o.herdrError})`}`);
+        console.log(`ShiftBoss on port ${o.setup.port}, owner ${o.owner}${o.terminalOk ? '' : `  (the terminal is not answering: ${o.terminalError})`}`);
         console.log(`${tick(o.setup.mcp.registered && o.setup.mcp.pointsHere)} MCP tools registered${o.setup.mcp.registered && !o.setup.mcp.pointsHere ? ' (points at another install)' : ''}`);
         console.log(`${tick(o.setup.statusTap.configured)} status line tap (optional)`);
         console.log(`${tick(!!o.settings.leadSession)} lead session: ${o.settings.leadSession || 'not set'}`);
@@ -402,25 +410,25 @@ could not reach: ${r.failed.join(', ')}` : ''}`);
       if (sub === 'cancel-replace') { await call('POST', `/api/replacements/${a1}/cancel`, {}); return console.log('replacement cancelled'); }
       if (sub === 'outside') {
         const rows = await call('GET', '/api/outside-sessions?days=' + (Number(flags.days) || 14));
-        if (!rows.length) return console.log('No Claude sessions outside herdr in that time.');
+        if (!rows.length) return console.log('No Claude sessions outside the terminal in that time.');
         for (const o of rows) console.log(`${o.sessionId}  ${o.suggestedName.padEnd(30)} ${o.lastAt.slice(0, 16)}  ${o.recent ? 'ACTIVE NOW  ' : ''}${(o.title ?? o.firstAsk ?? '').slice(0, 60)}\n${' '.repeat(38)}${o.cwd}`);
         return console.log('\nBring one in: shiftboss session bring-in <session-id> [--name N]   (close its old window first)');
       }
       if (sub === 'bring-in') {
         asOwner = true; onBehalf = true; setupCall = true; // used during setup, with the owner's consent
         const r = await call('POST', '/api/sessions/bring-in', { sessions: pos.slice(2).map((id) => ({ sessionId: id, name: pos.length === 3 ? flags.name : undefined })) });
-        return console.log(`opening in herdr: ${r.starting.join(', ')} (a new folder may ask "trust this folder?" there first)`);
+        return console.log(`opening in the terminal: ${r.starting.join(', ')} (a new folder may ask "trust this folder?" there first)`);
       }
       if (sub === 'spawn') {
         await call('POST', '/api/sessions/spawn', { name: a1, cwd: flags.cwd, model: flags.model || null, prompt: flags.prompt || null });
-        return console.log(`starting ${a1}; it appears in herdr within a few seconds (a new folder asks "trust this folder?" there first)`);
+        return console.log(`starting ${a1}; it appears in the terminal within a few seconds (a new folder asks "trust this folder?" there first)`);
       }
       if (sub === 'spawn-many') {
         if (!a1) throw new Error('usage: shiftboss session spawn-many <file.json>');
         const data = JSON.parse(await Bun.file(a1).text());
         const sessions = Array.isArray(data) ? data : data?.sessions;
         const r = await call('POST', '/api/sessions/spawn-many', { sessions });
-        return console.log(`starting ${r.names.length} one after another: ${r.names.join(', ')}\nResults arrive in the ShiftBoss feed (a new folder asks "trust this folder?" in herdr first).`);
+        return console.log(`starting ${r.names.length} one after another: ${r.names.join(', ')}\nResults arrive in the ShiftBoss feed (a new folder asks "trust this folder?" in the terminal first).`);
       }
       if (sub === 'replace') {
         const names = pos.slice(2);

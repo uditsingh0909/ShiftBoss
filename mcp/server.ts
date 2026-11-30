@@ -203,20 +203,20 @@ server.registerTool('onboarding_done', {
 }, wrap(async () => { await call('POST', '/api/onboarding/done', { done: true }); return 'setup finished'; }));
 
 server.registerTool('outside_sessions', {
-  title: 'Claude sessions outside herdr',
-  description: 'Claude Code sessions with recent history that are not running in herdr (started from the plain CLI, TUI or the desktop app), with their folder, name and last activity. Use with session_bring_in during setup.',
+  title: 'Claude sessions outside the terminal',
+  description: 'Claude Code sessions with recent history that are not running in the terminal (started from the plain CLI, TUI or the desktop app), with their folder, name and last activity. Use with session_bring_in during setup.',
   inputSchema: { days: z.number().int().min(1).max(60).optional() },
 }, wrap(async ({ days }) => JSON.stringify(await call('GET', '/api/outside-sessions?days=' + (days ?? 14)), null, 2)));
 
 server.registerTool('session_bring_in', {
-  title: 'Bring sessions into herdr',
-  description: 'Reopens Claude sessions from outside herdr inside herdr, each in its own tab with claude --resume, so they keep their full history. Confirm the list with the owner first, and ask them to close each old window so two copies do not write the same history.',
+  title: 'Bring sessions into the terminal',
+  description: 'Reopens Claude sessions from outside the terminal inside the terminal, each in its own tab with claude --resume, so they keep their full history. Confirm the list with the owner first, and ask them to close each old window so two copies do not write the same history.',
   inputSchema: { sessions: z.array(z.object({ sessionId: z.string(), name: z.string().max(40).optional() })).min(1).max(20) },
-}, wrap(async ({ sessions }) => { const r = await call('POST', '/api/sessions/bring-in', { sessions }); if (r.__held) return r.message; return `opening in herdr: ${r.starting.join(', ')}`; }));
+}, wrap(async ({ sessions }) => { const r = await call('POST', '/api/sessions/bring-in', { sessions }); if (r.__held) return r.message; return `opening in the terminal: ${r.starting.join(', ')}`; }));
 
 server.registerTool('session_spawn', {
   title: 'Start a Claude Code session',
-  description: 'Opens a new herdr tab in the folder and starts Claude Code, with an optional model and first prompt. A folder Claude has not opened before asks "trust this folder?" in herdr first; only the owner answers that.',
+  description: 'Opens a new terminal tab in the folder and starts Claude Code, with an optional model and first prompt. A folder Claude has not opened before asks "trust this folder?" in the terminal first; only the owner answers that.',
   inputSchema: { name: z.string().regex(/^[a-z][a-z0-9_-]{1,31}$/), cwd: z.string().max(400), model: z.enum(['sonnet', 'opus', 'haiku', 'fable']).optional(), prompt: z.string().max(8000).optional() },
 }, wrap(async ({ name, cwd, model, prompt }) => { const r = await call('POST', '/api/sessions/spawn', { name, cwd, model: model ?? null, prompt: prompt ?? null }); if (r.__held) return r.message; return `starting ${name}; watch the ShiftBoss feed for "ready" or "waiting for you"`; }));
 
@@ -276,13 +276,13 @@ server.registerTool('monitor_list', {
 // ---------- everything else ShiftBoss can do, so a session can do it when asked ----------
 server.registerTool('session_spawn_many', {
   title: 'Start several Claude Code sessions',
-  description: "Up to 20 at once, one after another, each in its own herdr tab. Goes through the owner's mode (risky: waits in Ask first and Safe auto).",
+  description: "Up to 20 at once, one after another, each in its own terminal tab. Goes through the owner's mode (risky: waits in Ask first and Safe auto).",
   inputSchema: { sessions: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9_-]{1,31}$/), cwd: z.string().max(400), model: z.enum(['sonnet', 'opus', 'haiku']).optional(), prompt: z.string().max(8000).optional() })).min(1).max(20), by: ME },
 }, wrap(async ({ sessions, by }) => { const r = await call('POST', '/api/sessions/spawn-many', { sessions, by }); return r.__held ? r.message : `starting ${r.names.join(', ')}`; }));
 
 server.registerTool('herdr_tidy', {
-  title: 'Tidy herdr into shared tabs',
-  description: "Regroups the running sessions so each herdr tab holds Settings → Sessions per tab (default 2) as split panes, and names each tab after its sessions. Moves live panes; nothing restarts. Goes through the owner's mode.",
+  title: 'Tidy the terminal into shared tabs',
+  description: "Regroups the running sessions so each terminal tab holds Settings → Sessions per tab (default 2) as split panes, and names each tab after its sessions. Moves live panes; nothing restarts. Goes through the owner's mode.",
   inputSchema: { by: ME },
 }, wrap(async ({ by }) => { const r = await call('POST', '/api/herdr/tidy', { by }); return r.__held ? r.message : `moved ${r.moved ?? 0}${r.failed?.length ? '; could not move: ' + r.failed.join('; ') : ''}`; }));
 
@@ -307,7 +307,7 @@ server.registerTool('task_send', {
 
 server.registerTool('task_new_session', {
   title: 'Start a new session for a task',
-  description: 'Starts a fresh Claude session in herdr just for this task: it is assigned the task and its first prompt is the task brief. Name and folder are optional (default: named after the task, in the folder of the lead session). Goes through the mode of the owner like any new session.',
+  description: 'Starts a fresh Claude session in the terminal just for this task: it is assigned the task and its first prompt is the task brief. Name and folder are optional (default: named after the task, in the folder of the lead session). Goes through the mode of the owner like any new session.',
   inputSchema: { task: TASK, name: z.string().max(40).optional(), cwd: z.string().max(400).optional(), model: z.enum(['opus', 'sonnet', 'haiku', 'fable']).optional(), by: ME },
 }, wrap(async ({ task, name, cwd, model, by }) => heldOr(await call('POST', `/api/tasks/${task}/new-session`, { name, cwd, model, by }), `${task}: starting a new session for it`)));
 
@@ -391,7 +391,7 @@ server.registerTool('settings_set', {
 
 server.registerTool('sessions_list', {
   title: 'List sessions',
-  description: 'Every Claude session ShiftBoss sees in herdr: status, context use, lane, current task, health.',
+  description: 'Every Claude session ShiftBoss sees in the terminal: status, context use, lane, current task, health.',
   inputSchema: {},
 }, wrap(async () => {
   const s = await call('GET', '/api/snapshot');
@@ -404,7 +404,7 @@ server.registerTool('sessions_list', {
 
 server.registerTool('session_prompt', {
   title: 'Send a prompt to another session',
-  description: 'Types a prompt into another session in herdr. Goes through the owner\'s mode (risky: waits for approval in Ask first and Safe auto).',
+  description: 'Types a prompt into another session in the terminal. Goes through the owner\'s mode (risky: waits for approval in Ask first and Safe auto).',
   inputSchema: { session: z.string().max(100), text: z.string().min(1).max(8000), by: ME },
 }, wrap(async ({ session, text, by }) => heldOr(await call('POST', `/api/sessions/${encodeURIComponent(session)}/prompt`, { text, by }), 'sent to ' + session)));
 

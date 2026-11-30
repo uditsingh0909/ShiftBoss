@@ -9,13 +9,13 @@ import { buildReport, type Audience } from './report';
 import { setupInfo } from './setup';
 import { safeUrl } from './guard';
 import { isMode, MODE_LABEL, type Actor, type Mode } from './gate';
-import { HerdrError } from './herdr';
 import { checkDirection, NotFound } from './db';
 import { mergeSettings } from './settings';
+import { FOLLOW_IDLE_MIN } from './move';
 import { onboardingPrompt } from './onboarding';
 import { checkSpawn, checkSpawnMany, NAME_RE, NAME_RULE, SPAWN_MANY_CAP } from './fleet';
 import { isSessionId, listOutside } from './outside';
-import { PaneBlockedError, promptText } from './herdr';
+import { PaneBlockedError, promptText, readFormAnswers, TerminalError } from './terminal/driver';
 import { SnapshotHub } from './stream';
 
 const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -40,7 +40,7 @@ export function makeApi(engine: Engine) {
   engine.onChange(() => hub.changed());
   const session = (name: string) => {
     const s = engine.sessions.find((x) => x.name === name);
-    if (!s) throw new Error(name + ' is not running in herdr');
+    if (!s) throw new Error(name + ' is not running in the terminal');
     return s;
   };
 
@@ -182,7 +182,7 @@ export function makeApi(engine: Engine) {
         const s = t?.session ? engine.sessions.find((x) => x.name === t.session) : null;
         if (!s) return fail('The session that owns this draft is not running, so nobody can post it', 409);
         store.approveSlack(id);
-        await engine.herdr.prompt(s.paneId, `${engine.cfg.ownerName} approved your draft for ${t!.id}. Post it exactly as written, then run: shiftboss slack sent ${id}\n\n${msg.text}`);
+        await engine.terminal.prompt(s.paneId, `${engine.cfg.ownerName} approved your draft for ${t!.id}. Post it exactly as written, then run: shiftboss slack sent ${id}\n\n${msg.text}`);
         store.addEvent(t!.id, 'Slack', 'you', 'Approved the draft; ' + s.name + ' will post it');
         return done(json({ ok: true }));
       }
@@ -256,18 +256,21 @@ export function makeApi(engine: Engine) {
         const n = store.listNeeds().find((x) => x.id === Number(r![1]));
         if (!n) return fail('No item ' + r[1], 404);
         if (n.answer) return fail('Already answered: ' + n.answer, 409);
-        const answer = str(b.answer, 'answer', 60);
-        if (!n.answers.includes(answer)) throw new Error('Pick one of: ' + n.answers.join(', '));
-        if (n.auto) {
-          // Permission prompts are answered by the user in herdr. ShiftBoss only brings the pane forward.
-          await engine.herdr.focus(session(n.session!).paneId);
-          return json({ ok: true, focused: true });
-        }
-        // Held for UNDO_MS so it can be taken back; the engine sends it to the session after that.
-        const saved: Need = store.answerNeed(n.id, answer);
-        if (n.taskId) store.addEvent(n.taskId, 'ShiftBoss', 'you', `Answered "${n.title}": ${answer}`);
-        engine.pushFeed('you', `answered ${n.title}: ${answer}`);
-        return done(json({ ...saved, undoMs: UNDO_MS }));
+        const option = b.option === undefined || b.option === null ? undefined : Number(b.option);
+        if (option !== undefined && (!Number.isInteger(option) || option < 1 || option > 9)) throw new Error('option must be a number from 1 to 9');
+        const text = typeof b.text === 'string' ? b.text.slice(0, 2000) : undefined;
+        // Claude's question form: one answer per question ({question, options, text?}).
+        const answers = b.answers === undefined || b.answers === null ? undefined : readFormAnswers(b.answers);
+        if (answers === null) throw new Error('answers must be a list of {question, options, text?}, one per question');
+        // A prompt of a blocked pane takes only the owner's own click in this dashboard. Never a session acting for the
+        // owner (CLI --as-owner, MCP), whatever the delegate setting says.
+        if (n.auto && (req.headers.get('x-shiftboss-by') || (typeof b.by === 'string' && b.by.trim())) && (option !== undefined || answers || n.prompt?.choices.some((c) => c.label === b.answer)))
+          return fail('A prompt in the terminal is answered only by you: in the ShiftBoss dashboard, or in the terminal. A session cannot answer it.', 403);
+        const answer = option !== undefined || answers ? (typeof b.answer === 'string' ? b.answer.slice(0, 300) : '') : str(b.answer, 'answer', 300);
+        const out = await engine.answerNeed(n.id, answer, 'you', { option, text, ...(answers ? { answers } : {}) });
+        if ('focused' in out) return json({ ok: true, focused: true });
+        if ('typed' in out) return done(json(out));
+        return done(json({ ...out, undoMs: UNDO_MS }));
       }
       r = m(/^\/api\/needs\/(\d+)\/undo$/);
       if (r && write) {
@@ -278,7 +281,7 @@ export function makeApi(engine: Engine) {
         const { was } = store.undoAnswer(Number(r[1]));
         if (was.sentAt) {
           const s = was.session ? engine.sessions.find((x) => x.name === was.session) : null;
-          if (s) await engine.herdr.prompt(s.paneId, `${engine.cfg.ownerName} took back the answer "${was.answer}" to "${was.title}". Do not act on it; wait for a new answer.`);
+          if (s) await engine.terminal.prompt(s.paneId, `${engine.cfg.ownerName} took back the answer "${was.answer}" to "${was.title}". Do not act on it; wait for a new answer.`);
         }
         if (was.taskId) store.addEvent(was.taskId, 'ShiftBoss', 'you', `Took back the answer "${was.answer}"`);
         engine.pushFeed('you', `took back: ${was.title}`);
@@ -307,7 +310,7 @@ export function makeApi(engine: Engine) {
         return done(json(st));
       }
       if (p === '/api/sessions/spawn' && write) {
-        // Quick action: a new herdr tab running Claude Code, optionally with a first prompt.
+        // Quick action: a new terminal tab running Claude Code, optionally with a first prompt.
         const b = await body<any>(req);
         const name = str(b.name, 'name', 40).trim();
         if (!NAME_RE.test(name)) return json({ error: 'Name: ' + NAME_RULE + '.' }, 400);
@@ -329,8 +332,43 @@ export function makeApi(engine: Engine) {
         const b = await body<any>(req);
         const perTab = b.perTab === undefined ? undefined : Number(b.perTab);
         if (perTab !== undefined && ![1, 2, 3, 4].includes(perTab)) return json({ error: 'perTab must be 1, 2, 3 or 4' }, 400);
-        const g = await engine.act('tidy', perTab ? { perTab } : {}, { actor: actorOf(req), by: byOf(req, b), summary: `regroup herdr tabs so ${perTab ?? 'the set number of'} sessions share each` });
+        const g = await engine.act('tidy', perTab ? { perTab } : {}, { actor: actorOf(req), by: byOf(req, b), summary: `regroup terminal tabs so ${perTab ?? 'the set number of'} sessions share each` });
         return done(gated(g, (res) => json(res ?? { ok: true })));
+      }
+      if (p === '/api/terminal/restore' && write) {
+        // The full-screen view opening on a stopped terminal: bring the tabs of last time back (and resume their
+        // sessions) before it opens a shell of its own. Answers how many panes come back; 0 when there is nothing
+        // to bring back, the terminal already runs, or restoring is turned off.
+        if (actorOf(req) !== 'owner') return ownerOnly('Bringing the terminal back');
+        try { return done(json({ panes: (await engine.terminal.restore?.()) ?? 0 })); }
+        catch (e) { return json({ error: (e as Error).message.slice(0, 300) }, 502); }
+      }
+      // ----- updating the terminal itself (server/hostupdate.ts) -----
+      if (p === '/api/terminal/update' && req.method === 'GET') return json(engine.terminalUpdateStatus() ?? { state: 'none', note: 'Not checked yet', target: 0, checkedAt: null, terminals: [] });
+      if (p === '/api/terminal/update' && write) {
+        // `now`: hand over now when nothing would be cut off (never through a busy session); else look and say.
+        if (actorOf(req) !== 'owner') return ownerOnly('Updating the terminal');
+        if (!engine.terminalUpdater) return fail('The terminal is not updated here', 404);
+        const b = await body<any>(req).catch(() => ({}));
+        const st = await engine.terminalUpdater.check({ apply: b?.now === true });
+        engine.emit();
+        return done(json(st));
+      }
+      // ----- moving sessions off herdr into the built-in terminal (server/move.ts) -----
+      if (p === '/api/terminal/move' && req.method === 'GET') return json({ plan: engine.movePlan(), herdr: engine.herdrState() });
+      if (p === '/api/terminal/move' && write) {
+        // Idle herdr sessions move one at a time (claude --resume, same session id, name and tasks); busy ones wait.
+        const b = await body<any>(req);
+        const names: string[] | null = b.all === true ? null : Array.isArray(b.sessions) ? [...new Set<string>(b.sessions.filter((x: unknown) => typeof x === 'string' && x.trim()).map((x: string) => x.trim()))] : [];
+        if (names && !names.length) return json({ error: 'Name at least one session, or pass all: true.' }, 400);
+        if (names && names.length > 50) return json({ error: 'At most 50 sessions at once.' }, 400);
+        const plan = engine.movePlan();
+        // follow: the ones that are busy now come over by themselves once free (Settings → autoMoveFromHerdr), unless
+        // the owner already chose a value there, 0 (never) included.
+        if (b.follow === true && b.dryRun !== true && actorOf(req) === 'owner' && store.settings().autoMoveFromHerdr === undefined) store.saveSettings(mergeSettings(store.settings(), { autoMoveFromHerdr: FOLLOW_IDLE_MIN }));
+        if (b.dryRun === true) return json({ dryRun: true, plan: names ? plan.filter((r) => names.includes(r.name)) : plan, unknown: names ? names.filter((n) => !plan.some((r) => r.name === n)) : [], herdr: engine.herdrState() });
+        const g = await engine.act('move', { names }, { actor: actorOf(req), by: byOf(req, b), summary: names ? `move ${names.join(', ')} into ShiftBoss's terminal` : "move every idle herdr session into ShiftBoss's terminal" });
+        return done(gated(g, (res) => json({ results: res.results, herdr: engine.herdrState() })));
       }
       if (p === '/api/sessions/spawn-many' && write) {
         // Start up to SPAWN_MANY_CAP sessions, one after another. Every row is checked like a single
@@ -345,7 +383,7 @@ export function makeApi(engine: Engine) {
         const names: string[] = Array.isArray(b.sessions) ? [...new Set<string>(b.sessions.filter((x: unknown) => typeof x === 'string' && x.trim()).map((x: string) => x.trim()))] : [];
         if (!names.length) return json({ error: 'Pick at least one session.' }, 400);
         if (names.length > SPAWN_MANY_CAP) return json({ error: `At most ${SPAWN_MANY_CAP} sessions at once.` }, 400);
-        for (const n of names) if (!engine.sessions.some((x) => x.name === n)) return json({ error: n + ' is not running in herdr' }, 400);
+        for (const n of names) if (!engine.sessions.some((x) => x.name === n)) return json({ error: n + ' is not running in the terminal' }, 400);
         const g = await engine.act('replace', { names }, { actor: actorOf(req), by: byOf(req, b), summary: `replace ${names.join(', ')} with fresh sessions through a handoff` });
         return done(gated(g, (res) => {
           const results = res.results as { id?: number; error?: string }[];
@@ -496,7 +534,7 @@ export function makeApi(engine: Engine) {
         const busy = s.status !== 'idle' && s.status !== 'done';
         const queued = !!store.monitorInFlight();
         engine.pushFeed('you', `asked for a check of ${mon.title} now`);
-        return done(json({ ...mon, session: s.name, waiting: s.status === 'blocked' ? `${s.name} is waiting on a prompt in herdr; the check goes once you answer it there`
+        return done(json({ ...mon, session: s.name, waiting: s.status === 'blocked' ? `${s.name} is waiting on a prompt in the terminal; the check goes once you answer it there`
           : busy ? `${s.name} is busy; the check goes when it is idle` : queued ? 'another check is running; this one goes next' : null }));
       }
       r = m(/^\/api\/monitors\/(\d+)\/report$/);
@@ -520,13 +558,13 @@ export function makeApi(engine: Engine) {
         engine.emit();
         return done(json(st));
       }
-      // ----- sessions that run outside herdr -----
+      // ----- sessions that run outside the terminal -----
       if (p === '/api/outside-sessions' && req.method === 'GET') {
         const days = Math.min(60, Math.max(1, Number(url.searchParams.get('days')) || 14));
         return json(outsideNow(days));
       }
       if (p === '/api/sessions/bring-in' && write) {
-        // Reopen sessions from plain Claude Code (CLI, TUI, desktop app) inside herdr with `claude --resume`.
+        // Reopen sessions from plain Claude Code (CLI, TUI, desktop app) inside the terminal with `claude --resume`.
         const b = await body<any>(req);
         const rows: any[] = Array.isArray(b.sessions) ? b.sessions : [];
         if (!rows.length) throw new Error('Pick at least one session.');
@@ -535,11 +573,11 @@ export function makeApi(engine: Engine) {
         const specs = checkSpawnMany(rows.map((r) => {
           if (!isSessionId(r?.sessionId)) throw new Error('Each row needs a Claude session id.');
           const o = known.get(r.sessionId);
-          if (!o) throw new Error(`No history found for ${r.sessionId}, or it is already running in herdr.`);
+          if (!o) throw new Error(`No history found for ${r.sessionId}, or it is already running in the terminal.`);
           if (!o.cwdExists) throw new Error(`${o.suggestedName}: its folder ${o.cwd} no longer exists.`);
           return { name: typeof r.name === 'string' && r.name.trim() ? r.name : o.suggestedName, cwd: o.cwd, model: null, prompt: null };
         }), engine.takenNames()).map((spec, i) => ({ ...spec, resume: rows[i].sessionId }));
-        const g = await engine.act('bring-in', { specs }, { actor: actorOf(req), by: byOf(req, b), summary: `reopen ${specs.length} session${specs.length === 1 ? '' : 's'} in herdr: ${specs.map((x) => x.name).join(', ')}` });
+        const g = await engine.act('bring-in', { specs }, { actor: actorOf(req), by: byOf(req, b), summary: `reopen ${specs.length} session${specs.length === 1 ? '' : 's'} in the terminal: ${specs.map((x) => x.name).join(', ')}` });
         return done(gated(g, () => json({ ok: true, starting: specs.map((x) => x.name) }, 202)));
       }
       // ----- first-run onboarding -----
@@ -549,7 +587,7 @@ export function makeApi(engine: Engine) {
         const ob = store.onboarding();
         const intake = snap.sessions.find((x) => /intake/i.test(x.name));
         return json({
-          setup: setupInfo(engine.cfg.port), onboarding: ob, owner: engine.cfg.ownerName, herdrOk: snap.herdrOk, herdrError: snap.herdrError,
+          setup: setupInfo(engine.cfg.port), onboarding: ob, owner: engine.cfg.ownerName, terminalOk: snap.terminalOk, terminalError: snap.terminalError,
           settings: { leadSession: snap.settings.leadSession ?? '', herdrWorkspace: snap.settings.herdrWorkspace ?? '', watchedChannels: snap.settings.watchedChannels ?? [] },
           sessions: snap.sessions.map((x) => ({ name: x.name, status: x.status, cwd: x.cwd, tasks: snap.tasks.filter((t) => t.session === x.name).length, askedAt: ob.asked[x.name] ?? null, usesTools: x.usesShiftbossTools })),
           intake: { running: intake?.name ?? null, state: snap.intakeState },
@@ -580,7 +618,7 @@ export function makeApi(engine: Engine) {
             const b2 = { by: req.headers.get('x-shiftboss-by') ?? 'a session' };
             const g = await engine.act('intake-run', {}, { actor: actorOf(req), by: b2.by, summary: `ask the intake to read back ${days} day(s) now` });
             if (g.status === 'done') prompted = true; else waiting = g.status === 'dry' ? 'not asked (Dry run)' : 'waiting for your approval in Needs you';
-          } catch (e) { waiting = /blocked|interactive|not ready/i.test((e as Error).message) ? 'waiting on a prompt in herdr' : (e as Error).message.slice(0, 200); }
+          } catch (e) { waiting = /blocked|interactive|not ready/i.test((e as Error).message) ? 'waiting on a prompt in the terminal' : (e as Error).message.slice(0, 200); }
         }
         engine.pushFeed('you', `sent the intake back ${days} day(s)`);
         return done(json({ ...st, prompted, intake: s?.name ?? null, waiting }));
@@ -593,7 +631,7 @@ export function makeApi(engine: Engine) {
         // "Check now": ask the intake session for one pass right away instead of waiting for its loop.
         if (store.intakeState().paused) return json({ error: 'Intake is paused. Resume it first.' }, 409);
         const s = engine.snapshot().sessions.find((x) => /intake/i.test(x.name));
-        if (!s) return json({ error: 'No intake session is running in herdr.' }, 404);
+        if (!s) return json({ error: 'No intake session is running in the terminal.' }, 404);
         const b = await body<any>(req).catch(() => ({}));
         const g = await engine.act('intake-run', {}, { actor: actorOf(req), by: byOf(req, b), summary: 'ask the intake for a pass now' });
         return done(gated(g, (res) => json(res)));
@@ -633,7 +671,7 @@ export function makeApi(engine: Engine) {
         const lead = resolveLead(engine.sessions, store.settings().leadSession ?? '');
         if (!lead) return fail('No lead session is running. Set one in Settings → Lead session.', 409);
         // ShiftBoss never answers a permission prompt: a message typed into a blocked pane could do exactly that.
-        if (lead.status === 'blocked') return fail(`${lead.name} is waiting on a permission prompt: answer it in herdr, then send again`, 409);
+        if (lead.status === 'blocked') return fail(`${lead.name} is waiting on a permission prompt: answer it in the terminal, then send again`, 409);
         // The row goes in first: the lead's transcript can show the message before herdr returns.
         const row = store.addChatOut(lead.name, text);
         let g;
@@ -648,7 +686,7 @@ export function makeApi(engine: Engine) {
       r = m(/^\/api\/sessions\/([^/]+)\/(prompt|focus|interrupt|screen|meta)$/);
       if (r) {
         const name = decodeURIComponent(r[1]);
-        if (r[2] === 'screen') return json({ text: await engine.herdr.read(session(name).paneId, 80) });
+        if (r[2] === 'screen') return json({ text: await engine.terminal.read(session(name).paneId, 80) });
         if (!write) return fail('Use POST', 405);
         if (r[2] === 'prompt') {
           const b = await body<any>(req);
@@ -660,11 +698,11 @@ export function makeApi(engine: Engine) {
           const g = await engine.act('prompt', { session: name, text }, { actor: actorOf(req), by: byOf(req, b), summary: `send a prompt to ${name}`, detail: text.slice(0, 1000) });
           if (g.status !== 'done') return done(gated(g, () => json({ ok: true })));
         }
-        if (r[2] === 'focus') await engine.herdr.focus(session(name).paneId);
+        if (r[2] === 'focus') await engine.terminal.focus(session(name).paneId);
         // Esc on a permission prompt denies it. ShiftBoss never answers a permission prompt, so no interrupt then.
         // The last poll is checked here and herdr's live status again in Herdr.interrupt.
         if (r[2] === 'interrupt') {
-          const blocked = () => fail(`${name} is waiting on a permission prompt: answer it in herdr`, 409);
+          const blocked = () => fail(`${name} is waiting on a permission prompt: answer it in the terminal`, 409);
           if (session(name).status === 'blocked') return blocked();
           const b = await body<any>(req).catch(() => ({}));
           let g;
@@ -709,7 +747,7 @@ export function makeApi(engine: Engine) {
       if (p === '/api/setup') return json(setupInfo(engine.cfg.port));
       return fail('Not found', 404);
     } catch (e) {
-      return fail((e as Error).message, e instanceof NotFound ? 404 : e instanceof HerdrError ? 502 : 400);
+      return fail((e as Error).message, e instanceof NotFound ? 404 : e instanceof TerminalError ? 502 : 400);
     }
   };
 }

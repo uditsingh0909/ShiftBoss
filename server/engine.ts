@@ -1,18 +1,20 @@
-// The engine polls herdr, transcripts and status-line data, keeps the store in sync
+// The engine polls the terminal, transcripts and status-line data, keeps the store in sync
 // (auto "needs you" items for blocked panes, dispatch), and builds the snapshot the UI streams.
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { MONITOR_SESSION, resolveLead, type AgentStatus, type EnvVersion, type Limits, type MergedPr, type Monitor, type Replacement, type Session, type Snapshot, clockTime } from '../shared/types';
+import { MONITOR_SESSION, resolveLead, type FormAnswer, type Need, type NeedPrompt, type PromptChoice, type WhyNot, type AgentStatus, type EnvVersion, type Limits, type MergedPr, type Monitor, type Replacement, type Session, type Snapshot, clockTime } from '../shared/types';
 import { MONITOR_REPORT_TIMEOUT_MS, MONITOR_RETRY_MS, leadAlertPrompt, monitorPrompt, pickDue } from './monitors';
 import { healthOf, loopKeys, overlapsOf } from './analysis';
 import { contextWindowFor, type Config } from './config';
 import { Store } from './db';
-import { Herdr, nameOf, type HerdrAgent } from './herdr';
+import { answerText, checkFormAnswers, formAnswerLabel, formOf, formTypable, inOrder, isPageOf, nameOf, promptKey, readFormPage, readPrompt, tickedOn, type TabInfo, type TerminalAgent, type TerminalDriver, type WorkspaceInfo } from './terminal/driver';
 import { claudeTabs, inWorkspace, isGeneratedTabLabel, NEW_TAB, pickSplit, tabLabel, tidyPlan, workspacesOf } from './panes';
 import { NAME_RE } from './fleet';
 import { contextPercent, parseFooter, readTap, type StatusInfo } from './statusline';
 import { contains, fetchPr, gh, targetStage, taskIdsIn } from './github';
-import { heatOf, holdsScheduledJob, Transcripts } from './transcripts';
+import { readOutside } from './outside';
+import { givenTabName, movePlan, moveWait, movingName, pickAutoMove, type MoveFacts, type MovePlanRow } from './move';
+import { askingPrompt, heatOf, holdsScheduledJob, Transcripts } from './transcripts';
 import { HANDOFF_TIMEOUT_MS, newerVersionOf, pickWornOut, handoffCheck, handoffPathFor, handoffRequest, isStartupQuestion, modelArg, nextReplacementName, replacementPrompt, type SpawnSpec } from './fleet';
 import { setupInfo } from './setup';
 import { actionKey, decide, type ActionKind, type Actor } from './gate';
@@ -23,7 +25,61 @@ import { CacheTracker } from './cache';
 
 type Listener = () => void;
 
-/** Wait before asking herdr again after `fails` failures in a row: one poll, then doubling, capped at 30 s. */
+/** A light tick after the terminal said its list changed comes at most this often (see Engine.tickSoon). */
+export const EARLY_TICK_MS = 250;
+
+/** What makes two reads of a blocked pane the same item: the prompt, and for Claude's question form whether the
+ *  dashboard can answer it (a form the host types page by page). */
+export const needPromptKey = (p: NeedPrompt): string => promptKey(p) + (p.questions && p.multi && p.remote ? '|form' : '');
+
+/** A prompt's item closes once the prompt has been gone this many reads in a row, over at least GONE_MS. */
+export const GONE_READS = 3;
+export const GONE_MS = 2000;
+
+/** A screen prompt as a need keeps: where the pointer was is not part of it. */
+function withoutFocus<T extends { focus?: number }>(p: T | null): Omit<T, 'focus'> | null {
+  if (!p) return null;
+  const { focus: _f, ...rest } = p;
+  return rest;
+}
+
+/** What a list of choices for a blocked pane always ends with: the owner's click brings the pane forward. */
+export const OPEN_IN_TERMINAL = 'Open in terminal';
+/** An answer to a blocked pane's prompt: typed into it, or not because the prompt had changed (closed as resolved). */
+export interface PromptAnswered { ok: true; typed: boolean; changed: boolean }
+
+/** Is this the same prompt read again (same kind, title, question and detail: a permission prompt's command), whatever else changed (remote, its choices read)? Pure. */
+export function samePrompt(a: NeedPrompt, b: NeedPrompt): boolean {
+  const norm = (t: string) => t.replace(/\s+/g, ' ').trim();
+  return a.type === b.type && norm(a.title) === norm(b.title) && norm(a.question) === norm(b.question) && norm(a.detail ?? '') === norm(b.detail ?? '');
+}
+
+/** Two reads of the one question Claude asked (AskUserQuestion), whatever the screen did meanwhile: same questions and options. Pure. */
+export function sameAsk(a: NeedPrompt, b: NeedPrompt): boolean {
+  if (a.type !== 'question' || b.type !== 'question' || !a.questions?.length || !b.questions?.length) return false;
+  const form = (p: NeedPrompt) => JSON.stringify(p.questions!.map((q) => [q.question, q.multi, q.options.map((o) => o.label)]));
+  return form(a) === form(b);
+}
+
+/** A blocked pane's item: what it says and the buttons it offers, from its prompt. Pure. */
+export function promptNeedFields(prompt: NeedPrompt | null): { body: string; answers: string[] } {
+  // A form of several questions or options is answered in the terminal: the dashboard offers one choice at a time.
+  const body = prompt?.remote && !prompt.multi
+    ? 'Answer it here, or in the terminal. Only your own answer is typed, and only into this very prompt.'
+    : 'Answer it in the terminal.';
+  // A form of several questions or options is answered whole: no one-option buttons for it here.
+  return { body, answers: [...(prompt?.remote && !prompt.multi ? prompt.choices.map((c) => c.label) : []), OPEN_IN_TERMINAL] };
+}
+
+/** Sessions that move into ShiftBoss's terminal at the same time (Engine.moveSessions). */
+export const MOVE_AT_ONCE = 3;
+/** A moved session's new copy counts as settled once it has been ready, unblocked and the same session this long, looked at this often. */
+export const MOVE_STEADY_MS = 500;
+export const MOVE_POLL_MS = 250;
+/** The other terminal's tabs and workspaces as read once for a batch of moves; null when it could not say. */
+interface MovePlaces { tabs: TabInfo[] | null; workspaces: WorkspaceInfo[] | null }
+
+/** Wait before asking the terminal again after `fails` failures in a row: one poll, then doubling, capped at 30 s. */
 export function herdrBackoffMs(fails: number, pollMs: number): number {
   if (fails <= 0) return 0;
   return Math.min(30_000, pollMs * 2 ** (fails - 1));
@@ -31,11 +87,11 @@ export function herdrBackoffMs(fails: number, pollMs: number): number {
 
 export class Engine {
   sessions: Session[] = [];
-  herdrOk = false;
-  herdrError: string | null = null;
+  terminalOk = false;
+  terminalError: string | null = null;
   private status = new Map<string, StatusInfo>(); // by session name
   private footerTurn = 0;
-  /** pane id -> herdr tab id, from the last agent list. */
+  /** pane id -> terminal tab id, from the last agent list. */
   private paneTabs = new Map<string, string>();
   private labelTurn = 0;
   /** Pane labels ShiftBoss itself set from a terminal title: never promoted to an agent name. */
@@ -54,12 +110,20 @@ export class Engine {
   private ghTimer: ReturnType<typeof setInterval> | null = null;
   private ghBusy = false;
   private busy = false;
-  private herdrFails = 0; // consecutive failed `herdr agent list` calls
-  private herdrRetryAt = 0;
+  private terminalFails = 0; // consecutive failed listings
+  private terminalRetryAt = 0;
+  private terminalNotice: string | null = null;
+  /** The terminal said its list changed: a light tick is due (tickSoon), or due once the running one ends. */
+  private soonTimer: ReturnType<typeof setTimeout> | null = null;
+  private soonAgain = false;
+  private lastTickAt = 0;
+  private offChange: (() => void) | null = null;
+  /** What the last tick listed: a light tick keeps herdr's sessions from it instead of asking herdr again. */
+  private lastAgents: TerminalAgent[] = [];
 
   /** The optional Slack bot: posts alerts to the DM and channel the owner set up. Off until a token is connected. */
   slack: SlackNotifier;
-  constructor(public cfg: Config, public store: Store, public herdr: Herdr) {
+  constructor(public cfg: Config, public store: Store, public terminal: TerminalDriver) {
     this.transcripts = new Transcripts(cfg.transcriptsDir);
     this.slack = new SlackNotifier(store, `http://127.0.0.1:${cfg.port}`, (t) => this.pushFeed('slack', t));
   }
@@ -80,65 +144,110 @@ export class Engine {
   start() {
     void this.tick();
     this.timer = setInterval(() => void this.tick(), this.cfg.pollMs);
+    this.offChange = this.terminal.onChange?.(() => this.tickSoon()) ?? null;
     void this.pollReleases();
     this.relTimer = setInterval(() => void this.pollReleases(), 5 * 60e3);
     setTimeout(() => void this.pollGitHub(), 15e3);
     this.ghTimer = setInterval(() => void this.pollGitHub(), 2 * 60e3);
   }
-  stop() { for (const t of [this.timer, this.relTimer, this.ghTimer]) if (t) clearInterval(t); }
+  stop() {
+    for (const t of [this.timer, this.relTimer, this.ghTimer]) if (t) clearInterval(t);
+    if (this.soonTimer) clearTimeout(this.soonTimer);
+    this.offChange?.(); this.offChange = null;
+  }
 
-  async tick() {
+  /**
+   * The terminal's list changed (a session's status, a new pane): a light tick soon, so the dashboard and needs see it
+   * within a fraction of a second instead of at the next tick. At most one every EARLY_TICK_MS.
+   */
+  private tickSoon(): void {
+    if (this.soonTimer) return;
+    const wait = Math.max(0, this.lastTickAt + EARLY_TICK_MS - Date.now());
+    this.soonTimer = setTimeout(() => {
+      this.soonTimer = null;
+      if (this.busy) { this.soonAgain = true; return; }
+      void this.tick(true);
+    }, wait);
+  }
+
+  /**
+   * One look at everything. `light` (the terminal said something changed): the sessions, their needs, answers waiting
+   * and dispatch only, from ShiftBoss's own terminal (herdr's sessions as the last tick listed them); the rest
+   * (replacements, monitors, labels, Slack, the footer) waits for the regular tick.
+   */
+  async tick(light = false) {
     if (this.busy) return;
     this.busy = true;
+    this.lastTickAt = Date.now();
     try {
+      if (light) {
+        if (!this.terminalOk || !this.terminal.listOwn) return;
+        let own: TerminalAgent[];
+        try { own = await this.terminal.listOwn(this.workspace()); } catch { return; } // the regular tick says why
+        const agents = [...own, ...this.lastAgents.filter((a) => this.terminal.legacyPane?.(a.pane_id))];
+        this.lastAgents = agents;
+        this.sessions = agents.map((a) => this.buildSession(a));
+        this.paneTabs = new Map(agents.filter((a) => a.tab_id).map((a) => [a.pane_id, a.tab_id!]));
+        await this.syncNeeds();
+        await this.flushAnswers();
+        this.dispatch(this.store.settings().switches.autoDispatch);
+        this.emit();
+        return;
+      }
       const settings = this.store.settings();
       const intake = this.store.intakeState();
       if (intake.paused && intake.resumeAt && Date.parse(intake.resumeAt) <= Date.now()) {
         this.store.resumeIntake(true);
         this.pushFeed('intake', 'resumed on schedule; catching up on what came in while paused');
       }
-      let agents: HerdrAgent[] = [];
-      // While herdr is down, ask it less often (backoff up to 30 s) and log the change once, not every tick.
-      if (Date.now() >= this.herdrRetryAt) {
+      let agents: TerminalAgent[] = [];
+      // While the terminal is down, ask it less often (backoff up to 30 s) and log the change once, not every tick.
+      if (Date.now() >= this.terminalRetryAt) {
         try {
-          agents = await this.herdr.list(settings.herdrWorkspace || this.cfg.herdrWorkspace);
-          if (this.herdrFails > 0) this.pushFeed('herdr', 'answering again');
-          this.herdrOk = true; this.herdrError = null; this.herdrFails = 0; this.herdrRetryAt = 0;
+          agents = await this.terminal.list(settings.herdrWorkspace || this.cfg.herdrWorkspace);
+          if (this.terminalFails > 0) this.pushFeed('terminal', 'the terminal is answering again');
+          this.terminalOk = true; this.terminalError = null; this.terminalFails = 0; this.terminalRetryAt = 0;
+          const note = this.terminal.notice?.() ?? null;
+          if (note && note !== this.terminalNotice) this.pushFeed('terminal', note);
+          this.terminalNotice = note;
         } catch (e) {
-          if (this.herdrFails === 0) this.pushFeed('herdr', 'not answering: ' + (e as Error).message + ' (retrying, less often while it is down)');
-          this.herdrFails++;
-          this.herdrRetryAt = Date.now() + herdrBackoffMs(this.herdrFails, this.cfg.pollMs);
-          this.herdrOk = false; this.herdrError = (e as Error).message;
+          if (this.terminalFails === 0) this.pushFeed('terminal', 'the terminal is not answering: ' + (e as Error).message + ' (retrying, less often while it is down)');
+          this.terminalFails++;
+          this.terminalRetryAt = Date.now() + herdrBackoffMs(this.terminalFails, this.cfg.pollMs);
+          this.terminalOk = false; this.terminalError = (e as Error).message;
         }
       }
-      // Footer text from one pane per tick keeps herdr load flat.
+      // Footer text from one pane per tick keeps the terminal's load flat.
       if (agents.length) {
         const a = agents[this.footerTurn++ % agents.length];
         try {
-          const f = parseFooter(await this.herdr.read(a.pane_id, 6));
+          const f = parseFooter(await this.terminal.read(a.pane_id, 6));
           if (f) this.status.set(nameOf(a), f);
         } catch { /* pane busy */ }
       }
+      this.lastAgents = agents;
       this.sessions = agents.map((a) => this.buildSession(a));
       this.paneTabs = new Map(agents.filter((a) => a.tab_id).map((a) => [a.pane_id, a.tab_id!]));
-      this.syncNeeds();
+      await this.syncNeeds();
       await this.flushAnswers();
       this.dispatch(settings.switches.autoDispatch);
       await this.advanceReplacements();
       await this.runMonitors();
       await this.closeReplaced();
       if (this.labelTurn % 30 === 1) await this.autoReplace(); // about once a minute
-      if (this.herdrOk && this.labelTurn++ % 15 === 0) await this.syncLabels(); // every ~30 s
+      if (this.labelTurn % 30 === 16) this.autoMove(settings.autoMoveFromHerdr ?? 0); // about once a minute; runs in the background
+      if (this.terminalOk && this.labelTurn++ % 15 === 0) await this.syncLabels(); // every ~30 s
       this.emit();
       try { this.slack.tick(this.snapshot()); } catch (e) { this.pushFeed('slack', 'could not check for alerts: ' + (e as Error).message.slice(0, 160)); }
     } catch (e) {
       this.pushFeed('shiftboss', 'poll failed: ' + (e as Error).message); // next tick retries
     } finally {
       this.busy = false;
+      if (this.soonAgain) { this.soonAgain = false; this.tickSoon(); }
     }
   }
 
-  private buildSession(a: HerdrAgent): Session {
+  private buildSession(a: TerminalAgent): Session {
     const name = nameOf(a);
     const sid = a.agent_session?.value ?? null;
     const st = sid ? this.transcripts.read(sid) : null;
@@ -171,6 +280,7 @@ export class Engine {
     const live = tap?.cache && Date.now() - tap.at < 15 * 60e3 ? tap.cache : null;
     return {
       name, paneId: a.pane_id, sessionId: sid, status, cwd: a.cwd, model: info?.model ?? model,
+      ...(this.terminal.legacyPane?.(a.pane_id) ? { inHerdr: true } : {}),
       contextTokens: ctxTokens, contextWindow: window, contextPct,
       tokensToday: tokensSince(nowMs - startOfDay.getTime()), tokens5h: tokensSince(5 * 3600e3),
       lastActivity: st?.lastActivity ? new Date(st.lastActivity).toISOString() : null,
@@ -186,27 +296,285 @@ export class Engine {
     };
   }
 
-  /** A blocked pane becomes a Permission item; it closes itself once the pane moves on. */
-  private syncNeeds() {
-    for (const s of this.sessions) {
-      const open = this.store.openAutoNeedFor(s.name);
-      if (s.status === 'blocked' && !open) {
-        const last = s.lines.filter((l) => l.kind === 'tool').at(-1);
-        this.store.addNeed({ kind: 'Permission', source: s.name + ' · herdr ' + s.paneId, title: `${s.name} is waiting for your permission.`,
-          body: 'Approve or deny it in herdr. ShiftBoss never answers a permission prompt for you.', code: last ? '⏺ ' + last.text : '',
-          answers: ['Open in herdr'], session: s.name, auto: true });
-        this.pushFeed(s.name, 'needs your permission');
-      } else if (s.status !== 'blocked' && open) {
-        this.store.answerNeed(open.id, 'Answered in herdr');
-      }
+  private promptSeen = new Map<string, string>();
+
+  /**
+   * What a blocked session's pane shows, read twice a moment apart so a half-drawn frame never counts. null: could
+   * not be read this tick (try again next tick). `prompt` is null when the screen shows no prompt ShiftBoss can read,
+   * or the pane is in the other terminal (its prompts are answered there). `remote`: a click in the dashboard can
+   * answer it (read with confidence, one choice, a host that has choose).
+   */
+  private async readPromptOf(s: Session): Promise<{ prompt: NeedPrompt | null; key: string; unread?: true; fromRecord?: true } | null> {
+    // Claude's own question (its question tool) is known from its transcript, whatever the screen looks like: the
+    // screen reader misreads some forms (a framed selector on Windows, several questions with tabs).
+    const asking = s.sessionId ? this.transcripts.read(s.sessionId)?.asking : null;
+    // The whole form (every question and option as Claude Code shows them) goes with Claude's question, so the dashboard
+    // can draw it; it is answered from there only when `remote` (below).
+    const questions = asking ? formOf(asking.questions) : null;
+    const withForm = <P extends NeedPrompt>(p: P): P => (questions ? { ...p, questions } : p);
+    const fromRecord = asking ? withForm(askingPrompt(asking)) : null;
+    if (!this.terminal.screen) {
+      if (fromRecord) return { prompt: fromRecord, key: promptKey(fromRecord), fromRecord: true };
+      return { prompt: null, key: '', unread: true };
     }
-    // A pane that was closed can never answer: close its item. Only when herdr answered this tick,
-    // so a herdr hiccup does not wipe every open item.
-    if (this.herdrOk) {
+    try {
+      const sa = await this.terminal.screen(s.paneId);
+      const a = withoutFocus(readPrompt(sa));
+      await Bun.sleep(150);
+      const sb = await this.terminal.screen(s.paneId);
+      const b = withoutFocus(readPrompt(sb));
+      if (fromRecord) {
+        // Answered from the dashboard only when the screen shows that very question, read with confidence: same options.
+        const same = (p: typeof a) => !!p && p.type === 'question' && p.sure && !p.multi && !fromRecord.multi
+          && p.choices.filter((c) => c.kind !== 'other').map((c) => c.label).join('\n') === fromRecord.choices.map((c) => c.label).join('\n');
+        if (same(a) && same(b) && promptKey(a!) === promptKey(b!)) {
+          const can = !!this.terminal.canChoose?.(s.paneId);
+          return { prompt: withForm({ ...a!, remote: can, ...(can ? {} : { why: 'old_terminal' as const }) }), key: promptKey(a!) };
+        }
+        // Several questions or a multi-select: answered from the dashboard when the host types forms page by page, no option
+        // has a preview, and both reads show the form's first page as Claude Code first draws it.
+        const first = (screen: string) => {
+          const page = readFormPage(screen);
+          return !!questions && isPageOf(page, questions[0]) && (!questions[0].multi || (page.focus === 1 && tickedOn(page).length === 0));
+        };
+        const typable = fromRecord.multi && !!questions && formTypable(asking!.questions) && !!this.terminal.canAnswerForm?.(s.paneId);
+        // Its own key: an item filed before the form was drawn (not remote) is replaced by one the dashboard can answer,
+        // and one it could answer is replaced once the form moved on in the terminal.
+        if (typable && first(sa) && first(sb)) return { prompt: { ...fromRecord, remote: true }, key: needPromptKey({ ...fromRecord, remote: true }), fromRecord: true };
+        const why: WhyNot = !fromRecord.multi ? 'not_on_screen' : !questions || !formTypable(asking!.questions) || !this.terminal.canAnswerForm?.(s.paneId) ? 'form_not_typable' : 'moved_on';
+        return { prompt: { ...fromRecord, why }, key: promptKey(fromRecord), fromRecord: true };
+      }
+      const key = a ? promptKey(a) : '';
+      if (key !== (b ? promptKey(b) : '')) return null;
+      if (!a) return { prompt: null, key };
+      const why: WhyNot | null = !a.sure ? 'unsure' : a.multi ? 'multi' : !this.terminal.canChoose?.(s.paneId) ? 'old_terminal' : null;
+      return { prompt: { ...a, remote: !why, ...(why ? { why } : {}) }, key };
+    } catch { return fromRecord ? { prompt: fromRecord, key: promptKey(fromRecord), fromRecord: true } : null; }
+  }
+
+
+  /**
+   * Reads in a row that did not show the open item's prompt (the pane not blocked, or blocked on nothing readable),
+   * and when the first of them was. The item closes only once the prompt has been gone for GONE_READS reads over at
+   * least GONE_MS (a redraw, a pane being resized or a status that flickers never closes it), or at once when the
+   * transcript shows Claude's question was answered.
+   */
+  private promptGone = new Map<string, { reads: number; since: number }>();
+  /** Sessions whose open item is a question Claude's transcript showed it asking. */
+  private askedBefore = new Set<string>();
+  /** GONE_READS and GONE_MS for this engine (a test shortens the wait). */
+  goneReads = GONE_READS;
+  goneMs = GONE_MS;
+
+  /** Has the open item's prompt been gone long enough to close it? Counts this read. */
+  private goneLongEnough(name: string): boolean {
+    const now = Date.now();
+    const g = this.promptGone.get(name) ?? { reads: 0, since: now };
+    g.reads++;
+    this.promptGone.set(name, g);
+    return g.reads >= this.goneReads && now - g.since >= this.goneMs;
+  }
+
+  /** A blocked pane becomes a Permission item, with its prompt when it can be read; it closes itself once the pane moves on or shows another prompt. */
+  private async syncNeeds() {
+    for (const s of this.sessions) {
+      try {
+        // A form being typed page by page changes on every key: no new item for it meanwhile.
+        if (this.typingForm.has(s.name)) continue;
+        let open = this.store.openAutoNeedFor(s.name);
+        if (s.status !== 'blocked') {
+          this.promptSeen.delete(s.name);
+          if (!open) { this.promptGone.delete(s.name); continue; }
+          // Claude's own question: its transcript says when it was answered (or set aside), and that is final.
+          const answered = open.prompt?.type === 'question' && !!s.sessionId && this.transcripts.read(s.sessionId)?.asking == null && this.askedBefore.has(s.name);
+          if (answered || this.goneLongEnough(s.name)) {
+            this.store.answerNeed(open.id, 'Answered in the terminal');
+            this.promptGone.delete(s.name);
+            this.askedBefore.delete(s.name);
+          }
+          continue;
+        }
+        const read = await this.readPromptOf(s);
+        if (!read) continue;
+        if (read.fromRecord || (s.sessionId && this.transcripts.read(s.sessionId)?.asking)) this.askedBefore.add(s.name);
+        const before = this.promptSeen.get(s.name);
+        this.promptSeen.set(s.name, read.key);
+        // A prompt read with confidence counts at once; anything else once two ticks agree (a prompt still drawing).
+        const settled = !!read.prompt?.sure || before === read.key || !!read.unread;
+        if (open && open.prompt && needPromptKey(open.prompt) === read.key) this.promptGone.delete(s.name);
+        // The same question read again, answerable from the dashboard now or no more (the screen check passed or not, the
+        // person moving or typing in it), or with more of it read: the item changes in place, keeping its id, so the
+        // dashboard updates it instead of notifying again. Also Claude's question read again from its transcript while
+        // the screen no longer matches (the owner answering it in the terminal).
+        if (open && open.prompt && read.prompt && settled && needPromptKey(open.prompt) !== read.key && (samePrompt(open.prompt, read.prompt) || sameAsk(open.prompt, read.prompt))) {
+          const f = promptNeedFields(read.prompt);
+          this.store.updateNeedPrompt(open.id, read.prompt, f.answers, f.body);
+          this.promptGone.delete(s.name);
+          continue;
+        }
+        if (open && open.prompt && settled && needPromptKey(open.prompt) !== read.key) {
+          // Another prompt read with confidence replaces it at once; nothing readable (a half-drawn or scrolled screen)
+          // only once that lasts.
+          if (read.prompt || this.goneLongEnough(s.name)) {
+            this.store.answerNeed(open.id, 'The prompt changed in the terminal');
+            this.promptGone.delete(s.name);
+            open = null;
+          }
+        } else if (open && !open.prompt && read.prompt && settled) {
+          this.store.answerNeed(open.id, 'The prompt changed in the terminal');
+          open = null;
+        }
+        // The form just sent, still in the transcript for a moment: not filed again.
+        const sent = this.formSent.get(s.name);
+        if (sent && (Date.now() > sent.until || !read.prompt || promptKey(read.prompt) !== sent.key)) this.formSent.delete(s.name);
+        else if (sent && !open) continue;
+        if (!open && settled) this.addPromptNeed(s, read.prompt);
+      } catch (e) { this.pushFeed(s.name, 'could not read its prompt: ' + (e as Error).message.slice(0, 120)); }
+    }
+    // A pane that was closed can never answer: close its item. Only when the terminal answered this tick,
+    // so a hiccup does not wipe every open item.
+    if (this.terminalOk) {
       const running = new Set(this.sessions.map((s) => s.name));
       for (const n of this.store.openAutoNeeds()) if (n.session && !running.has(n.session)) this.store.answerNeed(n.id, 'Session closed');
+      for (const name of [...this.promptSeen.keys()]) if (!running.has(name)) this.promptSeen.delete(name);
+      for (const name of [...this.promptGone.keys()]) if (!running.has(name)) this.promptGone.delete(name);
+      for (const name of [...this.askedBefore]) if (!running.has(name)) this.askedBefore.delete(name);
     }
   }
+
+  private addPromptNeed(s: Session, prompt: NeedPrompt | null) {
+    const last = s.lines.filter((l) => l.kind === 'tool').at(-1);
+    const asks = prompt?.type === 'question';
+    const { body } = promptNeedFields(prompt);
+    this.store.addNeed({ kind: 'Permission', source: s.name + ' · pane ' + s.paneId,
+      title: asks ? `${s.name} is asking you a question.` : `${s.name} is waiting for your permission.`,
+      body, code: prompt ? prompt.detail : last ? '⏺ ' + last.text : '',
+      // A form of several questions or options is answered whole: no one-option buttons for it here.
+      answers: promptNeedFields(prompt).answers, session: s.name, auto: true, prompt });
+    this.pushFeed(s.name, asks ? 'asks you a question' : 'needs your permission');
+  }
+
+  /**
+   * Answer a "needs you" item: the one path for the UI, the CLI and MCP. A prompt of a blocked pane (a Permission item)
+   * takes only a person's answer: the owner's own click in the dashboard (the API checks it is not a session acting for
+   * them), one of the options read from its screen, typed only into that very prompt (Engine.answerPrompt). Without a
+   * choice the owner's click brings the pane forward. Any other answer is held UNDO_MS so it can be taken back, then sent.
+   */
+  async answerNeed(id: number, answer: string, who: string, pick: { option?: number; text?: string; answers?: FormAnswer[] } = {}): Promise<Need | { focused: true } | PromptAnswered> {
+    const n = this.store.listNeeds().find((x) => x.id === id);
+    if (!n) throw new Error('No item ' + id);
+    if (n.answer) throw new Error('Already answered: ' + n.answer);
+    if (n.auto || n.kind === 'Permission') {
+      if (pick.answers) {
+        // Claude's question form: one answer per question. A form of one question with one choice is the prompt read
+        // from the screen, answered as before (its option and words).
+        const form = n.prompt?.questions;
+        if (!form) throw new Error('That item is not a question form: it takes one of its options');
+        const bad = checkFormAnswers(form, pick.answers);
+        if (bad) throw new Error(bad);
+        if (n.prompt!.multi) return this.answerForm(n, inOrder(pick.answers), who);
+        pick = { option: pick.answers[0].options[0], text: pick.answers[0].text };
+      }
+      const choices = n.prompt?.choices ?? [];
+      const choice = pick.option !== undefined ? choices.find((c) => c.n === pick.option) : choices.find((c) => c.label === answer);
+      // Several questions or several options: one option of the first question answers none of it.
+      if (choice && n.prompt?.multi && n.prompt.remote) throw new Error('This question form takes one answer per question (answers), or is answered in the terminal');
+      if (choice) return this.answerPrompt(n, choice, pick.text, who);
+      if (pick.option !== undefined) throw new Error('That is not one of its options: this prompt is answered in the terminal only');
+      if (!n.answers.includes(answer)) throw new Error('Pick one of: ' + n.answers.join(', '));
+      // "Open in terminal": the owner's click brings the pane forward.
+      const s = this.sessions.find((x) => x.name === n.session);
+      if (!s) throw new Error(n.session + ' is not running in the terminal');
+      await this.terminal.focus(s.paneId);
+      return { focused: true };
+    }
+    if (!n.answers.includes(answer)) throw new Error('Pick one of: ' + n.answers.join(', '));
+    const saved = this.store.answerNeed(n.id, answer);
+    const by = who;
+    if (n.taskId) this.store.addEvent(n.taskId, 'ShiftBoss', by, `Answered "${n.title}": ${answer}`);
+    this.pushFeed(by, `answered ${n.title}: ${answer}`);
+    this.emit();
+    return saved;
+  }
+
+  /**
+   * The owner's answer to a blocked pane's prompt. Refused unless a click can answer it (remote), the
+   * session still waits on it, and the words (if any) go with a refusal or a free-text row. The item is closed first,
+   * so one answer applies once; then the host reads the screen again and types the option's number only if it shows
+   * that very prompt. If it shows anything else, nothing is typed and the item stays closed as resolved.
+   */
+  private async answerPrompt(n: Need, choice: PromptChoice, text: string | undefined, who: string): Promise<PromptAnswered> {
+    const p = n.prompt!;
+    if (!p.remote) throw new Error('This prompt is answered in the terminal only');
+    const words = answerText(text);
+    if (words && !(choice.kind === 'deny' || choice.input)) throw new Error('Words go only with a "no" or with the row for your own answer');
+    if (choice.input && !words) throw new Error('Type the answer to send with that option');
+    const s = this.sessions.find((x) => x.name === n.session);
+    // Not waiting on it right now: nothing is typed. The item is not closed here (a status that flickers is no
+    // answer); it closes once the prompt is really gone (syncNeeds).
+    if (!s) throw new Error(n.session + ' is not running in the terminal any more');
+    if (s.status !== 'blocked') throw new Error('It is not waiting on that prompt right now (it may have been answered in the terminal)');
+    if (!this.terminal.choose || !this.terminal.canChoose?.(s.paneId)) throw new Error('This prompt is answered in the terminal only');
+    if (!this.store.claimNeed(n.id, choice.label)) throw new Error('Already answered');
+    const by = who;
+    const { remote: _r, ...expect } = p;
+    try {
+      const r = await this.terminal.choose(s.paneId, { expect, n: choice.n, ...(words ? { text: words } : {}) });
+      this.pushFeed(by, `answered ${s.name}'s prompt: ${choice.label}${words ? (r.text ? ' (with your words)' : ' (your words were not typed: the session did not wait for them)') : ''}`);
+      this.emit();
+      return { ok: true, typed: true, changed: false };
+    } catch (e) {
+      const changed = (e as { code?: string }).code === 'changed';
+      this.store.setNeedAnswer(n.id, changed ? 'The prompt changed in the terminal; nothing was typed' : 'Not typed: ' + (e as Error).message.slice(0, 120));
+      this.pushFeed(by, changed ? `answered ${s.name}'s prompt, but nothing was typed: ${(e as Error).message.slice(0, 120)}` : `could not answer ${s.name}'s prompt: ${(e as Error).message.slice(0, 120)}`);
+      this.emit();
+      if (changed) return { ok: true, typed: false, changed: true };
+      throw e;
+    }
+  }
+
+  /** Sessions whose question form is being typed right now (no new item for them meanwhile), and the form just sent
+   *  per session with until when its item is not filed again (the transcript shows the answer a moment later). */
+  private typingForm = new Set<string>();
+  private formSent = new Map<string, { key: string; until: number }>();
+
+  /**
+   * The owner's answers to Claude's question form (several questions, or several options), one per question, already
+   * checked against the form (checkFormAnswers). Refused unless the host types forms into that pane (remote) and
+   * the session waits on it. The item is closed first (one answer applies once); then the host types page by page,
+   * reading the screen before every key, and stops at the first page that is not as expected. Whatever it typed stays
+   * typed; the item stays closed and says how far it got.
+   */
+  private async answerForm(n: Need, answers: FormAnswer[], who: string): Promise<PromptAnswered> {
+    const p = n.prompt!;
+    const form = p.questions!;
+    if (!p.remote) throw new Error('This question form is answered in the terminal only');
+    const s = this.sessions.find((x) => x.name === n.session);
+    if (!s) throw new Error(n.session + ' is not running in the terminal any more');
+    if (s.status !== 'blocked') throw new Error('It is not waiting on that question right now (it may have been answered in the terminal)');
+    if (!this.terminal.answerForm || !this.terminal.canAnswerForm?.(s.paneId)) throw new Error('This question form is answered in the terminal only');
+    if (this.typingForm.has(s.name)) throw new Error('An answer is being typed into that session right now');
+    const label = formAnswerLabel(form, answers);
+    if (!this.store.claimNeed(n.id, label)) throw new Error('Already answered');
+    const by = who;
+    this.typingForm.add(s.name);
+    try {
+      const r = await this.terminal.answerForm(s.paneId, { questions: form, answers });
+      this.formSent.set(s.name, { key: promptKey(p), until: Date.now() + 8000 });
+      this.pushFeed(by, `answered ${s.name}'s ${form.length > 1 ? form.length + ' questions' : 'question'}: ${label}${r.sent ? '' : ' (not sent)'}`);
+      this.emit();
+      return { ok: true, typed: true, changed: false };
+    } catch (e) {
+      const changed = (e as { code?: string }).code === 'changed';
+      const why = (e as Error).message.slice(0, 160);
+      this.store.setNeedAnswer(n.id, changed ? 'The form changed in the terminal: ' + why : 'Not typed: ' + why);
+      this.pushFeed(by, changed ? `answered ${s.name}'s question form, but it was not as answered in the terminal: ${why}` : `could not answer ${s.name}'s question form: ${why}`);
+      this.emit();
+      if (changed) return { ok: true, typed: false, changed: true };
+      throw e;
+    } finally { this.typingForm.delete(s.name); }
+  }
+
 
   /** Deliver answers whose undo window has passed. */
   private waitingAnswers = new Set<number>();
@@ -221,7 +589,7 @@ export class Engine {
       }
       const s = this.sessions.find((x) => x.name === n.session);
       // herdr missed a poll, or the session is restarting: keep the answer and try again next tick.
-      if (!this.herdrOk || !s) {
+      if (!this.terminalOk || !s) {
         if (!this.waitingAnswers.has(n.id)) { this.waitingAnswers.add(n.id); this.pushFeed('shiftboss', `holding your answer for ${n.session} until it is running again`); }
         continue;
       }
@@ -235,7 +603,7 @@ export class Engine {
       if (!claimed) continue;
       const send = (async () => {
         try {
-          await this.herdr.prompt(s.paneId, `${this.cfg.ownerName}'s answer to "${n.title}": ${n.answer}`);
+          await this.terminal.prompt(s.paneId, `${this.cfg.ownerName}'s answer to "${n.title}": ${n.answer}`);
           this.waitingAnswers.delete(n.id);
           if (n.taskId) this.store.addEvent(n.taskId, 'ShiftBoss', 'shiftboss', `Sent the answer to ${s.name}`);
         } catch (e) {
@@ -266,11 +634,11 @@ export class Engine {
     if (t.stage > 1) throw new Error(`${taskId} is already past Queued; its brief was not sent again`);
     if (t.held) throw new Error(`${taskId} is on hold`);
     const s = this.sessions.find((x) => x.name === t.session);
-    if (!s) throw new Error(t.session + ' is not running in herdr');
+    if (!s) throw new Error(t.session + ' is not running in the terminal');
     if (this.dispatching.has(taskId)) throw new Error(taskId + ' is already being sent');
     this.dispatching.add(taskId);
     try {
-      await this.herdr.prompt(s.paneId, this.briefFor(taskId));
+      await this.terminal.prompt(s.paneId, this.briefFor(taskId));
     } finally { this.dispatching.delete(taskId); }
     this.store.updateTask(taskId, { stage: 2 }, who);
     this.store.addEvent(taskId, 'ShiftBoss', 'dispatcher', 'Sent the brief to ' + s.name);
@@ -348,34 +716,35 @@ export class Engine {
 
   /** What each action does. Everything a session or the dispatcher can ask for goes through here. */
   async execute(kind: ActionKind, p: any, who: string): Promise<any> {
-    const pane = (name: string) => { const s = this.sessions.find((x) => x.name === name); if (!s) throw new Error(name + ' is not running in herdr'); return s; };
+    const pane = (name: string) => { const s = this.sessions.find((x) => x.name === name); if (!s) throw new Error(name + ' is not running in the terminal'); return s; };
     switch (kind) {
       case 'dispatch': case 'dispatch-unvetted': await this.dispatchTask(p.taskId, who); return `sent ${p.taskId}`;
       case 'spawn': void this.spawnOne(p.spec); return `starting ${p.spec.name}`;
       case 'spawn-many': this.spawnMany(p.specs); return `starting ${p.specs.length} sessions`;
       case 'bring-in':
-        this.pushFeed(who, `bringing ${p.specs.length} session${p.specs.length === 1 ? '' : 's'} into herdr: ${p.specs.map((x: SpawnSpec) => x.name).join(', ')}`);
+        this.pushFeed(who, `bringing ${p.specs.length} session${p.specs.length === 1 ? '' : 's'} into the terminal: ${p.specs.map((x: SpawnSpec) => x.name).join(', ')}`);
         p.specs.forEach((spec: SpawnSpec, i: number) => void this.spawnOne(spec, `${i + 1}/${p.specs.length} `));
         return { starting: p.specs.map((x: SpawnSpec) => x.name) };
       case 'replace': return { results: await this.startReplacements(p.names) };
       case 'onboarding-ask': return this.onboardingAsk(p.sessions);
       case 'intake-run': {
         const s = this.sessions.find((x) => /intake/i.test(x.name));
-        if (!s) throw new Error('No intake session is running in herdr.');
+        if (!s) throw new Error('No intake session is running in the terminal.');
         const repo = setupInfo(this.cfg.port).repoPath;
-        await this.herdr.prompt(s.paneId, `${this.cfg.ownerName} asked for an intake check now. Run one pass immediately, exactly as ${repo}/docs/INTAKE.md says: intake_begin, then Slack, then Gmail (meeting notes and emails with asks), then intake_checkpoint. Then carry on with your normal loop.`);
+        await this.terminal.prompt(s.paneId, `${this.cfg.ownerName} asked for an intake check now. Run one pass immediately, exactly as ${repo}/docs/INTAKE.md says: intake_begin, then Slack, then Gmail (meeting notes and emails with asks), then intake_checkpoint. Then carry on with your normal loop.`);
         this.pushFeed(who, 'asked the intake for a check now');
         return { ok: true, session: s.name, busy: s.status === 'working' };
       }
       case 'prompt': {
         // Enter on a permission prompt could approve it: a prompt (held or not) is never typed there.
-        if (pane(p.session).status === 'blocked') throw new Error(`${p.session} is waiting on a permission prompt: answer it in herdr`);
-        await this.herdr.prompt(pane(p.session).paneId, p.text); this.pushFeed(who, '→ ' + p.session); return 'sent';
+        if (pane(p.session).status === 'blocked') throw new Error(`${p.session} is waiting on a permission prompt: answer it in the terminal`);
+        await this.terminal.prompt(pane(p.session).paneId, p.text); this.pushFeed(who, '→ ' + p.session); return 'sent';
       }
       case 'interrupt': {
-        if (pane(p.session).status === 'blocked') throw new Error(`${p.session} is waiting on a permission prompt: answer it in herdr`);
-        await this.herdr.interrupt(pane(p.session).paneId); this.pushFeed(who, 'interrupted ' + p.session); return 'interrupted';
+        if (pane(p.session).status === 'blocked') throw new Error(`${p.session} is waiting on a permission prompt: answer it in the terminal`);
+        await this.terminal.interrupt(pane(p.session).paneId); this.pushFeed(who, 'interrupted ' + p.session); return 'interrupted';
       }
+      case 'move': return { results: await this.moveSessions(p.names ?? null) };
       case 'tidy': { // in the spawn queue, so a split and a move never take the same free slot
         let out: { moved: number; failed: string[] } = { moved: 0, failed: [] };
         await this.queueSpawn(async () => { out = await this.tidyTabs(p.perTab); });
@@ -387,7 +756,7 @@ export class Engine {
         if (r.closedAt) return 'already closed';
         const old = this.sessions.find((s) => s.name === r.oldName);
         if (!old) { this.store.markReplacementClosed(r.id); return 'already gone'; }
-        await this.herdr.close(old.paneId); // refuses while it works or waits on a permission prompt
+        await this.terminal.close(old.paneId); // refuses while it works or waits on a permission prompt
         this.store.markReplacementClosed(r.id);
         this.pushFeed(who, `closed ${r.oldName}; ${r.newName} took over`);
         return 'closed ' + r.oldName;
@@ -397,9 +766,9 @@ export class Engine {
         if (!lead) throw new Error('No lead session is running (Settings: Lead session)');
         if (lead.name === this.monitorSession()?.name) throw new Error('The lead is the monitor session itself');
         // Typing into a pane that waits on a permission prompt could answer it: never.
-        if (lead.status === 'blocked') throw new Error(`${lead.name} is waiting on a permission prompt; answer it in herdr, then approve again`);
+        if (lead.status === 'blocked') throw new Error(`${lead.name} is waiting on a permission prompt; answer it in the terminal, then approve again`);
         const m = this.store.getMonitor(p.monitorId);
-        await this.herdr.prompt(lead.paneId, leadAlertPrompt(m, p.summary, this.cfg.port, !!p.recovered) + this.rules());
+        await this.terminal.prompt(lead.paneId, leadAlertPrompt(m, p.summary, this.cfg.port, !!p.recovered) + this.rules());
         this.pushFeed(who, `told ${lead.name} that ${m.title} ${p.recovered ? 'is fine again' : 'came back bad'}`);
         return 'told ' + lead.name;
       }
@@ -425,7 +794,7 @@ export class Engine {
     for (const name of names) {
       const s = this.sessions.find((x) => x.name === name);
       if (!s) { failed.push(name); continue; }
-      try { await this.herdr.prompt(s.paneId, onboardingPrompt(this.cfg.ownerName, name, repo) + this.rules()); asked[name] = new Date().toISOString(); }
+      try { await this.terminal.prompt(s.paneId, onboardingPrompt(this.cfg.ownerName, name, repo) + this.rules()); asked[name] = new Date().toISOString(); }
       catch { failed.push(name); }
     }
     this.store.saveOnboarding({ asked });
@@ -534,11 +903,34 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
   updateStatus: () => import('./update').UpdateStatus | null = () => null;
   updater: import('./update').Updater | null = null;
 
-  /** Why a restart (for an update) should wait, or null when nothing would be cut off. */
-  busyReason(): string | null {
+  /** Set by index.ts: updating the terminal itself (server/hostupdate.ts), shown on Settings and in shiftboss status. */
+  terminalUpdateStatus: () => import('../shared/types').TerminalUpdateStatus | null = () => null;
+  terminalUpdater: { check(o?: { apply?: boolean }): Promise<import('../shared/types').TerminalUpdateStatus> } | null = null;
+  /** The terminal's host is being replaced (holdTerminal): a restart for an update waits for it. */
+  private terminalUpdating = false;
+
+  /**
+   * Run `fn` (replacing the terminal's host) with the poll held: while the old host stops and the new one brings the
+   * tabs back, the board keeps the sessions as last seen instead of dropping them and their needs. Waits for a
+   * running tick first (30 s at most).
+   */
+  async holdTerminal<T>(fn: () => Promise<T>): Promise<T> {
+    for (let i = 0; this.busy && i < 600; i++) await Bun.sleep(50);
+    if (this.busy) throw new Error('the poll did not finish in time; tried again later');
+    this.busy = true; this.terminalUpdating = true;
+    try { return await fn(); } finally {
+      this.busy = false; this.terminalUpdating = false;
+      this.tickSoon();
+    }
+  }
+
+  /** Why a restart (for an update) should wait, or null when nothing would be cut off. `self`: the terminal's own
+   *  update asks, which does not wait for itself. */
+  busyReason(o: { self?: boolean } = {}): string | null {
+    if (this.terminalUpdating && !o.self) return 'the terminal is updated';
     if (this.sendingAnswers.size || this.store.pendingAnswers(0).length) return 'your answers are sent';
     if (this.dispatching.size) return 'a brief is sent';
-    if (this.spawnsPending || this.replacing.size) return 'new sessions have started';
+    if (this.spawnsPending || this.replacing.size || this.movesRunning) return 'new sessions have started';
     return null;
   }
   private queueSpawn(job: () => Promise<void>): Promise<void> {
@@ -551,23 +943,23 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
   /**
    * Start one session and send its first prompt. Never throws: the result goes to the feed.
    * A folder Claude has not seen asks "trust this folder?". That is the owner's call: ShiftBoss
-   * never answers it, it says the session is waiting for them in herdr.
+   * never answers it, it says the session is waiting for them in the terminal.
    */
   spawnOne(spec: SpawnSpec, tag = ''): Promise<void> {
     return this.queueSpawn(async () => {
       try {
-        const pane = await this.herdr.spawnClaude({ name: spec.name, cwd: spec.cwd, model: spec.model || undefined, resume: spec.resume || undefined, workspace: this.workspace() || undefined, ...this.placement() });
-        if (spec.prompt) await this.herdr.prompt(pane, spec.prompt);
+        const pane = await this.terminal.spawnAgent({ name: spec.name, cwd: spec.cwd, model: spec.model || undefined, resume: spec.resume || undefined, workspace: this.workspace() || undefined, ...this.placement() });
+        if (spec.prompt) await this.terminal.prompt(pane, spec.prompt);
         if (spec.taskId && spec.prompt) {
           // Started for a task: its brief was the first prompt, so the task is in progress now.
           const t = this.store.getTask(spec.taskId);
           if (t && t.stage <= 1 && t.session === spec.name) this.store.updateTask(t.id, { stage: 2 }, 'ShiftBoss');
           this.store.addEvent(spec.taskId, 'ShiftBoss', 'dispatcher', `Started ${spec.name} for it; the brief was its first prompt`);
         }
-        this.pushFeed('shiftboss', `${tag}session ${spec.name} is ${spec.resume ? 'back, running in herdr with its full history' : 'ready'}${spec.prompt ? ' and has its first prompt' : ''}`);
+        this.pushFeed('shiftboss', `${tag}session ${spec.name} is ${spec.resume ? 'back, running in the terminal with its full history' : 'ready'}${spec.prompt ? ' and has its first prompt' : ''}`);
       } catch (e) {
         const msg = (e as Error).message;
-        if (isStartupQuestion(msg)) this.pushFeed('shiftboss', `${tag}session ${spec.name} started but is waiting for you in herdr (a startup question, such as trusting the folder)${spec.prompt ? '. Send the first prompt once it is ready' : ''}`);
+        if (isStartupQuestion(msg)) this.pushFeed('shiftboss', `${tag}session ${spec.name} started but is waiting for you in the terminal (a startup question, such as trusting the folder)${spec.prompt ? '. Send the first prompt once it is ready' : ''}`);
         else this.pushFeed('shiftboss', `${tag}could not start session ${spec.name}: ${msg.slice(0, 200)}`);
       }
       this.emit();
@@ -580,6 +972,222 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
     specs.forEach((spec, i) => void this.spawnOne(spec, `${i + 1}/${specs.length} `));
   }
 
+  // ---------- moving sessions off herdr ----------
+  /** Sessions being moved right now. */
+  private movingNow = new Set<string>();
+  /** Automatic moves that failed, and when: no second try for AUTO_MOVE_RETRY_MS. */
+  private autoMoveTried = new Map<string, number>();
+
+  private moveFacts(s: Session): MoveFacts {
+    const active = this.store.listReplacements().find((r) => (r.oldName === s.name || r.newName === s.name) && !['done', 'failed', 'cancelled'].includes(r.state));
+    const typing = this.store.pendingAnswers(0).some((n) => n.session === s.name) ? 'an answer is about to be typed into it'
+      : this.store.listTasks().some((t) => t.session === s.name && this.dispatching.has(t.id)) ? 'a brief is being sent to it'
+      : this.store.monitorInFlight() && this.monitorSession()?.name === s.name ? 'a monitor check is running in it'
+      : null;
+    return {
+      inHerdr: !!s.inHerdr,
+      transcript: !!(s.sessionId && this.transcripts.findPath(s.sessionId)),
+      tools: s.sessionId ? this.transcripts.read(s.sessionId)?.tools ?? [] : [],
+      busyWith: this.movingNow.has(s.name) ? 'being moved now' : active ? 'being replaced' : null,
+      typing,
+      // (The copy an unfinished move of this very session left behind is not a twin: the next move finishes it.)
+      twin: s.sessionId ? this.sessions.find((x) => x !== s && x.sessionId === s.sessionId && x.name !== movingName(s.name))?.name ?? null : null,
+    };
+  }
+
+  /** Every herdr session: which can move now, which wait and why (`shiftboss terminal move --dry-run`). */
+  movePlan(): MovePlanRow[] {
+    return movePlan(this.sessions.map((s) => ({ s, f: this.moveFacts(s) })));
+  }
+
+  /** herdr beside the built-in terminal, for `shiftboss status`: null when this runtime has no herdr side. */
+  herdrState(): { installed: boolean; answering: boolean; sessions: number } | null {
+    const st = this.terminal.legacyState?.() ?? null;
+    return st ? { ...st, sessions: this.sessions.filter((s) => s.inHerdr).length } : null;
+  }
+
+  /**
+   * Move herdr sessions into the built-in terminal, one at a time: `names`, or every herdr session when null. A
+   * session that cannot move now is reported as waiting with the reason and left alone. Never throws per session.
+   */
+  async moveSessions(names: string[] | null): Promise<{ name: string; result: 'moved' | 'waiting' | 'failed'; why?: string }[]> {
+    type Row = { name: string; result: 'moved' | 'waiting' | 'failed'; why?: string };
+    const list = names ?? this.sessions.filter((s) => s.inHerdr).map((s) => s.name);
+    const out: (Row | null)[] = list.map(() => null);
+    const go: number[] = [];
+    list.forEach((name, i) => {
+      const s = this.sessions.find((x) => x.name === name);
+      if (!s) { out[i] = { name, result: 'failed', why: 'not running' }; return; }
+      const wait = moveWait(s, this.moveFacts(s));
+      if (wait) { out[i] = { name, result: wait === 'already in the built-in terminal' ? 'failed' : 'waiting', why: wait }; return; }
+      go.push(i);
+    });
+    // The other terminal's tabs and workspaces are read once for the whole batch, not once per session.
+    let places: Promise<MovePlaces> | null = null;
+    const placesOnce = () => (places ??= this.readPlaces());
+    // Up to MOVE_AT_ONCE sessions move at the same time: starting each new copy stays one at a time (where its tab
+    // goes depends on the ones before), the wait for Claude Code to come up and the rest run side by side.
+    const one = async (i: number) => {
+      const name = list[i];
+      this.movingNow.add(name);
+      this.movesRunning++;
+      let err: string | null = null;
+      try { err = await this.moveOne(name, placesOnce); }
+      catch (e) { err = (e as Error).message; }
+      finally { this.movingNow.delete(name); this.movesRunning--; }
+      if (err) this.pushFeed('shiftboss', `${name} was not moved: ${err.slice(0, 200)}`);
+      out[i] = err ? { name, result: 'failed', why: err } : { name, result: 'moved' };
+      this.emit();
+    };
+    const queue = [...go];
+    await Promise.all(Array.from({ length: Math.min(MOVE_AT_ONCE, queue.length) }, async () => { for (let i = queue.shift(); i !== undefined; i = queue.shift()) await one(i); }));
+    return out as Row[];
+  }
+
+  /** Moves running now (busyReason: an update waits for them). */
+  private movesRunning = 0;
+
+  /** The other terminal's tabs and workspaces with their names, for keeping a moved session's place. Never throws. */
+  private async readPlaces(): Promise<MovePlaces> {
+    const [tabs, workspaces] = await Promise.all([this.terminal.tabs().catch(() => null), (this.terminal.workspaces?.() ?? Promise.resolve([])).catch(() => null)]);
+    return { tabs, workspaces };
+  }
+
+  /**
+   * One move. Returns null when it moved, else why not; the herdr pane is then left exactly as it was.
+   * 1. Check the herdr pane again, live: idle or done, same Claude session id.
+   * 2. Start `claude --resume <id>` in the built-in terminal (only there, never in herdr), in the folder the session
+   *    started in, same model, under a temporary name so two sessions never share one.
+   * 3. Wait until the new pane is ready, not blocked, and reports the same Claude session id for a moment.
+   * 4. Check the herdr pane once more and close it (the driver refuses while it works or waits on a prompt).
+   * 5. Give the new pane the session's name: tasks, lane, lead, monitors and questions follow the name.
+   * Any failure after step 2 closes the new pane again (it is idle), so only the herdr session is left running.
+   */
+  private async moveOne(name: string, places: () => Promise<MovePlaces> = () => this.readPlaces()): Promise<string | null> {
+    const ws = this.workspace();
+    const live = async () => this.terminal.list(ws);
+    // The new copy is in ShiftBoss's own terminal: waiting for it asks that terminal only (not the other one too).
+    const own = async () => (this.terminal.listOwn ? this.terminal.listOwn(ws) : this.terminal.list(ws));
+    const okStatus = (st: string | undefined) => st === 'idle' || st === 'done';
+    const s = this.sessions.find((x) => x.name === name);
+    if (!s) return 'not running';
+    const sid = s.sessionId;
+    const all = await live(); // one listing for both checks below
+    const before = all.find((a) => a.pane_id === s.paneId);
+    if (!before) return 'its herdr pane is gone';
+    if (!okStatus(before.agent_status)) return before.agent_status === 'blocked' ? 'waiting on a permission prompt or a question' : before.agent_status;
+    if (!sid || before.agent_session?.value !== sid) return 'its Claude session id changed; try again';
+    const path = this.transcripts.findPath(sid);
+    if (!path) return 'its transcript was not found';
+    // `claude --resume` finds a session by the folder it started in; the pane's folder now may be another.
+    let cwd = s.cwd;
+    try { cwd = readOutside(path)?.cwd ?? s.cwd; } catch { /* keep the pane's folder */ }
+    if (!existsSync(cwd)) return `its folder ${cwd} no longer exists`;
+    const temp = movingName(name);
+    // An earlier move of this session that did not finish left its copy in ShiftBoss's terminal under the temporary
+    // name (the same Claude session, started with --resume). Nothing new is started then: that copy is the one to
+    // finish with. A session called that anywhere else, or with another Claude session in it, is not ours.
+    const leftAgent = all.find((a) => nameOf(a) === temp);
+    const left = leftAgent && !this.terminal.legacyPane?.(leftAgent.pane_id) && (leftAgent.agent_session?.value ?? sid) === sid ? leftAgent.pane_id : null;
+    if (leftAgent && !left) return `a session named ${temp} is already running`;
+    this.pushFeed('shiftboss', left ? `finishing the move of ${name} into ShiftBoss's terminal (its copy there is already running)` : `moving ${name} into ShiftBoss's terminal (claude --resume, same session)`);
+    // It keeps its place: the workspace and the tab called what its workspace and tab are called now, so sessions
+    // that shared them still do. A tab without a name is shared through the session that moved from it before.
+    const from = this.placeOf(before, await places());
+    let pane = '';
+    if (left) pane = left;
+    else try {
+      // One start at a time (moves run side by side): the tab a copy joins depends on the copies started before it.
+      await this.queueSpawn(async () => {
+        const mate = from.tab && !from.tabLabel ? this.movedFrom.get(from.tab) : undefined;
+        pane = await this.terminal.spawnAgent({
+          name: temp, cwd, model: modelArg(s.model) ?? undefined, resume: sid, builtinOnly: true, ...this.placement(),
+          // Without a name for its tab the new tab has none either (never the temporary "-moving" name).
+          ...(mate ? { beside: mate } : {}), tabLabel: from.tabLabel ?? '', workspaceLabel: from.workspaceLabel,
+        });
+        // The next session from the same unnamed tab goes beside this one, even while this one still settles.
+        if (from.tab && !this.movedFrom.has(from.tab)) this.movedFrom.set(from.tab, pane);
+      });
+    } catch (e) {
+      const msg = (e as Error).message;
+      if (isStartupQuestion(msg)) return `the new session waits on a question in ShiftBoss's terminal (shiftboss attach ${temp}); answer it there and close it (or ${name} in herdr): both now run the same session`;
+      // It may have started and only not been seen as ready: never leave a second copy of the session running.
+      const stray = (await live().catch(() => [] as TerminalAgent[])).find((a) => nameOf(a) === temp && !this.terminal.legacyPane?.(a.pane_id));
+      let tidy = '';
+      if (stray) { try { await this.terminal.close(stray.pane_id); tidy = '; its copy there was closed'; } catch (e2) { tidy = `; its copy there (${temp}) is still open (${(e2 as Error).message.slice(0, 80)}) and the next try finishes with it`; } }
+      return 'could not start it in the built-in terminal: ' + msg.slice(0, 200) + tidy;
+    }
+    const undo = async (why: string): Promise<string> => {
+      if (from.tab && this.movedFrom.get(from.tab) === pane) this.movedFrom.delete(from.tab);
+      try { await this.terminal.close(pane); return why + '; the new pane was closed and ' + name + ' stays in herdr'; }
+      catch (e) { return `${why}; ${name} stays in herdr, and the new pane ${temp} could not be closed (${(e as Error).message.slice(0, 100)}): close it with shiftboss attach ${temp}`; }
+    };
+    if (this.terminal.legacyPane?.(pane)) return undo('it started in herdr, not in the built-in terminal');
+    // 3. The new session must be ready, unblocked and the same Claude session, steadily (MOVE_STEADY_MS: the id can
+    // change only with another hook event, and blocked is checked on every look).
+    const until = Date.now() + 20_000;
+    let steadySince = 0;
+    for (;;) {
+      if (Date.now() > until) return undo('the new session did not settle within 20 s');
+      const a = (await own().catch(() => [] as TerminalAgent[])).find((x) => x.pane_id === pane);
+      if (!a) return `the new session exited while starting; ${name} stays in herdr`;
+      if (a.agent_status === 'blocked') return `the new session waits on a question in ShiftBoss's terminal (shiftboss attach ${temp}); ${name} stays in herdr. Answer it there and close one of the two: both run the same session`;
+      const now = a.agent_session?.value ?? null;
+      if (now && now !== sid) return undo(`it came up as another Claude session (${now.slice(0, 8)}…), not ${sid.slice(0, 8)}…`);
+      if (okStatus(a.agent_status) && now === sid) { if (!steadySince) steadySince = Date.now(); else if (Date.now() - steadySince >= MOVE_STEADY_MS) break; }
+      else steadySince = 0;
+      await Bun.sleep(MOVE_POLL_MS);
+    }
+    // 4. The herdr pane once more, then close it.
+    const old = (await live()).find((a) => a.pane_id === s.paneId);
+    if (old && !okStatus(old.agent_status)) return undo(`${name} in herdr became ${old.agent_status} during the move`);
+    if (old) {
+      try { await this.terminal.close(s.paneId); }
+      catch (e) { return undo(`could not close the herdr pane (${(e as Error).message.slice(0, 120)})`); }
+    }
+    // 5. The real name, now that the herdr pane is gone.
+    let renamed = false;
+    for (let i = 0; i < 3 && !renamed; i++) {
+      try { await this.terminal.renameAgent(pane, name); await this.terminal.renamePane(pane, name).catch(() => {}); renamed = true; }
+      catch { await Bun.sleep(300); }
+    }
+    if (!renamed) {
+      this.pushFeed('shiftboss', `${name} moved, but it still runs as ${temp}: rename did not go through`);
+      return `moved, but it still runs as ${temp} (rename failed); its tasks wait until it is named ${name}`;
+    }
+    if (from.tab && !this.movedFrom.has(from.tab)) this.movedFrom.set(from.tab, pane);
+    this.sessions = this.sessions.map((x) => (x.paneId === s.paneId ? { ...x, paneId: pane, inHerdr: undefined } : x));
+    this.pushFeed('shiftboss', `${name} moved into ShiftBoss's terminal with its full history; the herdr pane is closed`);
+    return null;
+  }
+
+  /** The other terminal's tab id -> the pane a session from that tab became here (for tabs that have no name). */
+  private movedFrom = new Map<string, string>();
+
+  /** What a session's tab and workspace are called in the terminal it runs in, as far as the runtime tells. Never throws. */
+  private placeOf(a: TerminalAgent, places: MovePlaces): { tab?: string; tabLabel?: string; workspaceLabel?: string } {
+    const tab = a.tab_id ?? this.paneTabs.get(a.pane_id);
+    let tabLabel: string | undefined, workspaceLabel: string | undefined;
+    if (places.tabs) { const t = places.tabs.find((x) => x.tab_id === tab); tabLabel = givenTabName(t?.label, t?.number); } // else without its tab's name
+    if (places.workspaces) workspaceLabel = places.workspaces.find((w) => w.workspace_id === a.workspace_id)?.label.trim() || undefined;
+    return { tab, tabLabel, workspaceLabel };
+  }
+
+  /** Settings → autoMoveFromHerdr: move one herdr session that has been quiet that long. Never two at once. */
+  autoMove(idleMin: number, nowMs = Date.now()): void {
+    if (!idleMin || this.movingNow.size || !this.terminalOk) return;
+    const pick = pickAutoMove(this.sessions.map((s) => ({ s, f: this.moveFacts(s) })), idleMin, this.autoMoveTried, nowMs);
+    if (!pick) return;
+    void this.act('move', { names: [pick] }, { actor: 'auto', by: 'shiftboss', summary: `Move ${pick} into ShiftBoss's terminal: idle ${idleMin}+ min`, detail: 'Same Claude session, history, name and tasks; the herdr pane closes once the new one runs.' })
+      .then((r) => {
+        const res = r.status === 'done' ? (r.result.results as { result: string; why?: string }[])[0] : null;
+        if (res && res.result !== 'moved') { this.autoMoveTried.set(pick, nowMs); this.pushFeed('shiftboss', `could not move ${pick} yet: ${res.why ?? res.result}`); }
+      })
+      .catch((e) => { this.autoMoveTried.set(pick, nowMs); this.pushFeed('shiftboss', `could not move ${pick}: ${(e as Error).message.slice(0, 160)}`); });
+  }
+
+  // ---------- monitors ----------
+
   // ---------- replacing sessions ----------
   private replacing = new Set<number>(); // replacement ids whose new session is being started right now
 
@@ -589,7 +1197,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
     for (const name of names) {
       try {
         const s = this.sessions.find((x) => x.name === name);
-        if (!s) throw new Error(name + ' is not running in herdr');
+        if (!s) throw new Error(name + ' is not running in the terminal');
         if (this.store.activeReplacementFor(name)) throw new Error(name + ' is already being replaced');
         const newer = newerVersionOf(name, this.sessions.map((x) => x.name));
         if (newer) throw new Error(`${newer} is already running and took over from ${name}: close ${name} instead`);
@@ -616,7 +1224,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
     const r = this.store.getReplacement(id);
     if (!r) throw new Error('No replacement ' + id);
     if (!this.store.claimReplacement(id, ['pending', 'requested', 'stalled', 'ready', 'failed'], 'cancelled')) {
-      throw new Error(r.state === 'cancelled' ? 'Already cancelled' : `Too late to cancel: ${r.newName} was already started. Close it in herdr if you do not want it.`);
+      throw new Error(r.state === 'cancelled' ? 'Already cancelled' : `Too late to cancel: ${r.newName} was already started. Close it in the terminal if you do not want it.`);
     }
     this.pushFeed('you', `cancelled replacing ${r.oldName}`);
     this.emit();
@@ -632,13 +1240,13 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
     const s = this.sessions.find((x) => x.name === r.oldName);
     if (!s) return;
     if (s.status === 'blocked') {
-      if (!r.error) this.store.updateReplacement(r.id, { error: `${r.oldName} is waiting at a prompt in herdr; ShiftBoss asks for the handoff once it moves on` });
+      if (!r.error) this.store.updateReplacement(r.id, { error: `${r.oldName} is waiting at a prompt in the terminal; ShiftBoss asks for the handoff once it moves on` });
       return;
     }
     if (!this.store.claimReplacement(r.id, ['pending'], 'requested')) return;
     try {
       const existing = (() => { try { return statSync(r.handoffPath).size > 0; } catch { return false; } })();
-      await this.herdr.prompt(s.paneId, handoffRequest(this.cfg.ownerName, r.oldName, r.handoffPath, existing) + this.rules());
+      await this.terminal.prompt(s.paneId, handoffRequest(this.cfg.ownerName, r.oldName, r.handoffPath, existing) + this.rules());
       this.store.updateReplacement(r.id, { requestedAt: new Date().toISOString(), error: null });
       this.pushFeed('shiftboss', `asked ${r.oldName} for its handoff (${r.handoffPath})`);
     } catch (e) {
@@ -659,7 +1267,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
     const running = (n: string) => this.sessions.find((x) => x.name === n);
     switch (r.state) {
       case 'pending': {
-        if (!this.herdrOk) return;
+        if (!this.terminalOk) return;
         if (!running(r.oldName)) { this.store.updateReplacement(r.id, { state: 'failed', error: `${r.oldName} is no longer running, so it cannot write a handoff` }); return; }
         await this.requestHandoff(r);
         return;
@@ -680,7 +1288,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
         return;
       }
       case 'ready': {
-        if (!this.herdrOk || this.replacing.has(r.id)) return;
+        if (!this.terminalOk || this.replacing.has(r.id)) return;
         if (!this.store.claimReplacement(r.id, ['ready'], 'starting')) return;
         // The planned name may have been taken since the request.
         const newName = running(r.newName) ? nextReplacementName(r.oldName, this.takenNames()) : r.newName;
@@ -691,7 +1299,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
       }
       case 'starting': {
         // Only stuck here if ShiftBoss restarted mid-start.
-        if (this.replacing.has(r.id) || !this.herdrOk) return;
+        if (this.replacing.has(r.id) || !this.terminalOk) return;
         if (running(r.newName)) this.store.updateReplacement(r.id, { state: 'started', error: null });
         else this.store.updateReplacement(r.id, { state: 'failed', error: `ShiftBoss restarted while starting ${r.newName}; cancel and replace again` });
         return;
@@ -702,7 +1310,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
       }
       case 'moved': {
         // The new session came up on a startup question (such as trusting the folder). The owner answers
-        // that in herdr; the first prompt goes only once the pane is plainly ready for input.
+        // that in the terminal; the first prompt goes only once the pane is plainly ready for input.
         if (this.replacing.has(r.id)) return; // the start job sends it itself
         const s = running(r.newName);
         if (!s || (s.status !== 'idle' && s.status !== 'done')) return;
@@ -724,7 +1332,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
     let pane: string | null = null;
     try {
       const old = this.sessions.find((s) => s.name === r.oldName); // open beside it, so the handover can be watched
-      pane = await this.herdr.spawnClaude({ name: r.newName, cwd: r.cwd, model: r.model ?? undefined, workspace: this.workspace() || undefined, ...this.placement(), beside: old?.paneId });
+      pane = await this.terminal.spawnAgent({ name: r.newName, cwd: r.cwd, model: r.model ?? undefined, workspace: this.workspace() || undefined, ...this.placement(), beside: old?.paneId });
       this.store.updateReplacement(r.id, { state: 'started', error: null });
       this.pushFeed('shiftboss', `${r.newName} is up to replace ${r.oldName}`);
     } catch (e) {
@@ -735,8 +1343,8 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
         this.emit();
         return;
       }
-      this.store.updateReplacement(r.id, { state: 'started', error: `${r.newName} is waiting for you in herdr (a startup question); its first prompt goes once it is ready` });
-      this.pushFeed('shiftboss', `${r.newName} started but is waiting for you in herdr (a startup question, such as trusting the folder)`);
+      this.store.updateReplacement(r.id, { state: 'started', error: `${r.newName} is waiting for you in the terminal (a startup question); its first prompt goes once it is ready` });
+      this.pushFeed('shiftboss', `${r.newName} started but is waiting for you in the terminal (a startup question, such as trusting the folder)`);
     }
     this.moveState(this.store.getReplacement(r.id)!);
     if (pane) await this.sendFirstPrompt(this.store.getReplacement(r.id)!, pane);
@@ -752,7 +1360,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
   private async sendFirstPrompt(r: Replacement, pane: string) {
     if (r.state !== 'moved' || r.promptedAt) return;
     try {
-      await this.herdr.prompt(pane, replacementPrompt({ newName: r.newName, oldName: r.oldName, handoffPath: r.handoffPath, transcriptPath: r.transcriptPath, shiftbossCli: setupInfo(this.cfg.port).repoPath + '/cli/shiftboss.ts' }) + this.rules());
+      await this.terminal.prompt(pane, replacementPrompt({ newName: r.newName, oldName: r.oldName, handoffPath: r.handoffPath, transcriptPath: r.transcriptPath, shiftbossCli: setupInfo(this.cfg.port).repoPath + '/cli/shiftboss.ts' }) + this.rules());
       this.store.updateReplacement(r.id, { state: 'done', promptedAt: new Date().toISOString(), error: null });
       const min = this.store.settings().closeOldAfterMin ?? 30;
       this.pushFeed('shiftboss', `${r.newName} has its first prompt; ` + (min ? `${r.oldName} closes in ${min} min` : `${r.oldName} can be closed when you are ready`));
@@ -795,9 +1403,9 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
    */
   async syncLabels(): Promise<{ panes: number; agents: number; tabs: number }> {
     const done = { panes: 0, agents: 0, tabs: 0 };
-    let panes, tabs, agents: HerdrAgent[];
-    try { [panes, tabs, agents] = await Promise.all([this.herdr.panes(), this.herdr.tabs(), this.herdr.list('')]); }
-    catch (e) { this.noteLabels('herdr did not list its panes: ' + (e as Error).message.slice(0, 120)); return done; }
+    let panes, tabs, agents: TerminalAgent[];
+    try { [panes, tabs, agents] = await Promise.all([this.terminal.panes(), this.terminal.tabs(), this.terminal.list('')]); }
+    catch (e) { this.noteLabels('the terminal did not list its panes: ' + (e as Error).message.slice(0, 120)); return done; }
     const wss = new Set(workspacesOf(tabs, this.workspace()));
     panes = panes.filter((p) => !p.workspace_id || wss.has(p.workspace_id));
     tabs = tabs.filter((t) => wss.has(t.workspace_id ?? ''));
@@ -817,10 +1425,10 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
         // A label becomes a name when ShiftBoss knows it (a task or a replacement) or a person typed it; one ShiftBoss
         // copied from the title (now, or before a restart: it still equals the title) never does.
         const typed = label !== this.labelsSet.get(p.pane_id) && label !== (a.terminal_title_stripped ?? '').trim() && label !== p.pane_id && !this.tabsWritten.has(label);
-        if (!name && label && (known.has(label) || typed) && NAME_RE.test(label) && taken.get(label) === 1) { await this.herdr.renameAgent(p.pane_id, label); name = label; done.agents++; }
+        if (!name && label && (known.has(label) || typed) && NAME_RE.test(label) && taken.get(label) === 1) { await this.terminal.renameAgent(p.pane_id, label); name = label; done.agents++; }
         const want = name || nameOf(a);
         if (!label || (name && label !== name)) {
-          await this.herdr.renamePane(p.pane_id, want); done.panes++;
+          await this.terminal.renamePane(p.pane_id, want); done.panes++;
           if (!name) this.labelsSet.set(p.pane_id, want); else this.labelsSet.delete(p.pane_id);
         }
         shown.set(p.pane_id, name || label || want);
@@ -832,7 +1440,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
       const want = tabLabel(ps.map((p) => shown.get(p.pane_id) ?? '').filter(Boolean), closing);
       const cur = tabs.find((t) => t.tab_id === tab)?.label ?? '';
       if (!want || want === cur || !isGeneratedTabLabel(cur, allNames, this.tabsWritten)) continue;
-      try { await this.herdr.renameTab(tab, want); this.tabsWritten.add(want); done.tabs++; } catch (e) { this.noteLabels('could not rename a tab: ' + (e as Error).message.slice(0, 120)); }
+      try { await this.terminal.renameTab(tab, want); this.tabsWritten.add(want); done.tabs++; } catch (e) { this.noteLabels('could not rename a tab: ' + (e as Error).message.slice(0, 120)); }
     }
     return done;
   }
@@ -844,7 +1452,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
    */
   async tidyTabs(perTabArg?: number): Promise<{ moved: number; failed: string[] }> {
     const perTab = perTabArg ?? this.store.settings().sessionsPerTab ?? 2;
-    const [allPanes, allTabs, agents] = await Promise.all([this.herdr.panes(), this.herdr.tabs(), this.herdr.list('')]);
+    const [allPanes, allTabs, agents] = await Promise.all([this.terminal.panes(), this.terminal.tabs(), this.terminal.list('')]);
     const names = new Map(agents.map((a) => [a.pane_id, nameOf(a)]));
     const closing = this.closingNames();
     // Each workspace on its own: a session never moves to another workspace.
@@ -853,17 +1461,17 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
     const newTabs = new Map<string, string>(); // per workspace and group: a session never leaves its workspace
     for (const m of plan) {
       try {
-        if (m.tab === NEW_TAB && !newTabs.has(m.key)) { newTabs.set(m.key, await this.herdr.movePaneToNewTab(m.pane, names.get(m.pane) ?? '')); moved++; continue; }
+        if (m.tab === NEW_TAB && !newTabs.has(m.key)) { newTabs.set(m.key, await this.terminal.movePaneToNewTab(m.pane, names.get(m.pane) ?? '')); moved++; continue; }
         const tabId = m.tab === NEW_TAB ? newTabs.get(m.key)! : m.tab;
-        const into = (await this.herdr.panes()).filter((p) => p.tab_id === tabId);
-        const at = into.length ? pickSplit(await this.herdr.layout(into[0].pane_id)) : null;
+        const into = (await this.terminal.panes()).filter((p) => p.tab_id === tabId);
+        const at = into.length ? pickSplit(await this.terminal.layout(into[0].pane_id)) : null;
         if (!at) throw new Error('its target tab is gone');
-        await this.herdr.movePane(m.pane, tabId, at.pane, at.direction); moved++;
+        await this.terminal.movePane(m.pane, tabId, at.pane, at.direction); moved++;
       } catch (e) { failed.push(`${names.get(m.pane) ?? m.pane}: ${(e as Error).message.slice(0, 120)}`); }
     }
     await this.syncLabels();
     if (failed.length) this.pushFeed('shiftboss', `tidy moved ${moved} session${moved === 1 ? '' : 's'}; could not move ${failed.join('; ')}`);
-    else this.pushFeed('shiftboss', moved ? `tidied herdr: moved ${moved} session${moved === 1 ? '' : 's'} so tabs hold ${perTab} each` : `herdr tabs already hold up to ${perTab} each`);
+    else this.pushFeed('shiftboss', moved ? `tidied the terminal: moved ${moved} session${moved === 1 ? '' : 's'} so tabs hold ${perTab} each` : `terminal tabs already hold up to ${perTab} each`);
     return { moved, failed };
   }
 
@@ -872,7 +1480,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
   private noteLabels(why: string) {
     if (this.labelNoted === why) return;
     this.labelNoted = why;
-    this.pushFeed('shiftboss', 'herdr tab and pane names: ' + why);
+    this.pushFeed('shiftboss', 'terminal tab and pane names: ' + why);
   }
 
   /** Sessions ShiftBoss tried to replace by itself, and when: no second try for 30 minutes. */
@@ -884,7 +1492,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
    */
   async autoReplace(nowMs = Date.now()) {
     const st = this.store.settings();
-    if (st.autoReplace === false || !this.herdrOk || this.spawnsPending) return;
+    if (st.autoReplace === false || !this.terminalOk || this.spawnsPending) return;
     const pick = pickWornOut(this.sessions, {
       lead: resolveLead(this.sessions, st.leadSession ?? '')?.name ?? null, thresholds: st.thresholds,
       replacements: this.store.listReplacements(), tried: this.autoTried, nowMs,
@@ -894,7 +1502,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
     this.autoTried.set(pick.s.name, nowMs);
     const params = { names: [pick.s.name] };
     if (this.store.wasRejected(actionKey('replace', params))) return; // you said no
-    try { await this.act('replace', params, { actor: 'auto', by: 'shiftboss', summary: `Replace ${pick.s.name}: ${pick.why}`, detail: 'It writes a handoff first; a fresh session takes over from it, beside it in herdr.' }); }
+    try { await this.act('replace', params, { actor: 'auto', by: 'shiftboss', summary: `Replace ${pick.s.name}: ${pick.why}`, detail: 'It writes a handoff first; a fresh session takes over from it, beside it in the terminal.' }); }
     catch (e) { this.pushFeed('shiftboss', `could not replace ${pick.s.name}: ${(e as Error).message.slice(0, 160)}`); }
   }
 
@@ -912,7 +1520,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
    */
   async closeReplaced(nowMs = Date.now()) {
     const min = this.store.settings().closeOldAfterMin ?? 30;
-    if (!min || !this.herdrOk) return;
+    if (!min || !this.terminalOk) return;
     let rows: Replacement[];
     try { rows = this.store.replacementsToClose(); } catch { return; }
     for (const r of rows) {
@@ -922,7 +1530,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
         if (!old) { this.store.markReplacementClosed(r.id); continue; } // already closed by hand
         const succ = this.sessions.find((s) => s.name === r.newName);
         if (!succ || succ.status === 'lost') { this.noteClose(r, `${r.newName} is not running`); continue; }
-        if (old.status === 'blocked') { this.noteClose(r, 'it waits on a permission prompt; it closes once you answer it in herdr'); continue; }
+        if (old.status === 'blocked') { this.noteClose(r, 'it waits on a permission prompt; it closes once you answer it in the terminal'); continue; }
         if (old.status === 'working') continue; // busy: next tick
         if (r.holdUntil && Date.parse(r.holdUntil) > nowMs) { this.noteClose(r, `kept open until ${clockTime(r.holdUntil)}`); continue; }
         const tools = old.sessionId ? this.transcripts.read(old.sessionId)?.tools ?? [] : [];
@@ -959,7 +1567,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
         if (becameAlerting) { this.pushFeed('monitor', `${m.title} is alerting: two checks in a row could not be done`); void this.tellLeadAboutMonitor(m, 'two checks in a row could not be done', false); }
       }
     } catch (e) { this.pushFeed('monitor', 'could not update monitors: ' + (e as Error).message.slice(0, 200)); }
-    if (!this.herdrOk || this.sendingMonitor) return;
+    if (!this.terminalOk || this.sendingMonitor) return;
     const s = this.monitorSession();
     if (!s || (s.status !== 'idle' && s.status !== 'done')) return; // working, or blocked on a prompt: never type into it
     let due;
@@ -994,7 +1602,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
   ownerMonitorChecks = new Set<number>();
 
   async sendMonitorCheck(monitorId: number, session: Session, nowMs = Date.now()): Promise<void> {
-    if (session.status === 'blocked') throw new Error(`${session.name} is waiting on a prompt in herdr`);
+    if (session.status === 'blocked') throw new Error(`${session.name} is waiting on a prompt in the terminal`);
     this.sendingMonitor = true;
     try {
       const m = this.store.getMonitor(monitorId);
@@ -1002,7 +1610,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
       const text = monitorPrompt(m, prev ? { at: prev.reportedAt!, verdict: prev.verdict, summary: prev.summary } : null, setupInfo(this.cfg.port).repoPath);
       const check = this.store.startMonitorCheck(monitorId, nowMs);
       try {
-        await this.herdr.prompt(session.paneId, text);
+        await this.terminal.prompt(session.paneId, text);
       } catch (e) {
         this.store.abandonMonitorCheck(check.id);
         throw e;
@@ -1028,7 +1636,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
     if (Math.random() < 0.01) this.transcripts.evict(); // now and then is enough
     return {
       now: new Date().toISOString(),
-      herdrOk: this.herdrOk, herdrError: this.herdrError,
+      terminalOk: this.terminalOk, terminalError: this.terminalError,
       sessions: this.sessions,
       tasks,
       needs: this.store.listNeeds(),
@@ -1044,6 +1652,7 @@ ${pr.branch}`).filter((id) => this.store.getTask(id));
       onboarding: this.store.onboarding(),
       owner: this.cfg.ownerName,
       update: this.updateStatus(),
+      terminalUpdate: this.terminalUpdateStatus(),
       feed: this.feed.slice(0, 40),
       replacements: this.store.listReplacements(),
       actions: this.store.listActions(),

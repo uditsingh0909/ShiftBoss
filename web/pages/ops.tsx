@@ -4,6 +4,7 @@ import { act, ago, agoText, api, C, Card, Dot, Empty, Hero, hhmm, href, Pick, Se
 import { IntakeControl } from '../intake-control';
 import { resetTours } from '../tour';
 import { ModePicker } from '../mode';
+import { MoveIdle } from './sessions';
 import { NotificationSettings } from '../notify';
 import { SlackSettingsSection } from '../slack';
 
@@ -180,6 +181,30 @@ async function tidy(perTab: number) {
   } catch (e) { toast((e as Error).message); }
 }
 
+/** Settings → Updates: the terminal itself, after an update (server/hostupdate.ts). Only on this computer. */
+function TerminalUpdateRow() {
+  const snap = useSnap()!;
+  const t = snap.terminalUpdate;
+  const [busy, setBusy] = useState(false);
+  if (!t || t.state === 'none') return null;
+  const tone = t.state === 'failed' ? C.red : t.state === 'waiting' || t.state === 'off' || t.state === 'updating' ? C.amber : C.green;
+  const now = async () => {
+    setBusy(true);
+    try { const r = await api<{ note: string }>('POST', '/api/terminal/update', { now: true }); toast(r.note); } catch (e) { toast((e as Error).message); }
+    setBusy(false);
+  };
+  const behind = t.state === 'waiting' || t.state === 'off' || t.state === 'failed';
+  return (
+    <div className="row well" style={{ gap: 14, padding: '12px 16px', flexWrap: 'wrap' }}>
+      <div className="col" style={{ gap: 4, flex: '1 1 280px', minWidth: 0 }}>
+        <span style={{ fontSize: 14 }}>The terminal</span>
+        <span style={{ fontSize: 12, color: tone }}>{t.state === 'updating' ? 'Updating the terminal…' : t.note}{t.checkedAt ? <span className="faint"> · checked {agoText(t.checkedAt)}</span> : null}</span>
+      </div>
+      {behind && <button type="button" className="pill sm" disabled={busy || t.state === 'updating'} onClick={() => void now()}>{busy ? 'Updating…' : 'Update now if safe'}</button>}
+    </div>
+  );
+}
+
 export function SettingsPage({ section }: { section?: string }) {
   const snap = useSnap()!;
   const [st, setSt] = useState<Settings>(snap.settings);
@@ -266,9 +291,18 @@ export function SettingsPage({ section }: { section?: string }) {
             <Pick id="close-old" label="Close a replaced session" value={String(st.closeOldAfterMin ?? 30)} onChange={(v) => setSt({ ...st, closeOldAfterMin: Number(v) })}
               options={[['0', 'Never: I close it'], ['10', 'After 10 minutes'], ['30', 'After 30 minutes'], ['60', 'After 1 hour'], ['120', 'After 2 hours']].map(([value, label]) => ({ value, label }))} />
           </Field>
-          <Field id="per-tab" label="Sessions per herdr tab" hint="New sessions join the newest tab with room as side-by-side columns. Each tab is named after its sessions. Tidy regroups the running ones without restarting them.">
+          {(snap.sessions.some((x) => x.inHerdr) || (st.autoMoveFromHerdr ?? 0) > 0) && (
+            <Field id="auto-move" label="Move herdr sessions to ShiftBoss's terminal" hint={`Each session still in herdr restarts in ShiftBoss's terminal with its full history (same Claude session, name and tasks) once it has been idle this long, one at a time. Never while it works, waits on you, holds a scheduled job or runs a background command. ${snap.sessions.filter((x) => x.inHerdr).length} still in herdr.`}>
+              <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+                <Pick id="auto-move" label="Move herdr sessions to ShiftBoss's terminal" value={String(st.autoMoveFromHerdr ?? 0)} onChange={(v) => setSt({ ...st, autoMoveFromHerdr: Number(v) })}
+                  options={[['0', 'Never: I move them'], ['5', 'After 5 idle minutes'], ['15', 'After 15 idle minutes'], ['60', 'After 1 idle hour']].map(([value, label]) => ({ value, label }))} />
+                <MoveIdle />
+              </div>
+            </Field>
+          )}
+          <Field id="per-tab" label="Sessions per terminal tab" hint="New sessions join the newest tab with room as side-by-side columns. Each tab is named after its sessions. Tidy regroups the running ones without restarting them.">
             <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
-              <Seg label="Sessions per herdr tab" value={String(st.sessionsPerTab ?? 2) as '1' | '2' | '3' | '4'} options={['1', '2', '3', '4'] as const}
+              <Seg label="Sessions per terminal tab" value={String(st.sessionsPerTab ?? 2) as '1' | '2' | '3' | '4'} options={['1', '2', '3', '4'] as const}
                 onChange={(v) => setSt({ ...st, sessionsPerTab: Number(v) as 1 | 2 | 3 | 4 })} />
               <button type="button" className="pill sm" onClick={() => void tidy(st.sessionsPerTab ?? 2)}>Tidy into tabs</button>
             </div>
@@ -285,7 +319,7 @@ export function SettingsPage({ section }: { section?: string }) {
         <SettingsSection id="lanes" title="Lanes and slots" text="What each session works on, and how many tasks it holds at once. Each row saves by itself.">
           <div style={{ gridColumn: '1 / -1' }} className="col divide">
             {snap.sessions.map((s) => <div key={s.name} style={{ padding: '10px 0' }}><LaneRow name={s.name} lane={s.lane} slots={s.slots} /></div>)}
-            {!snap.sessions.length && <Empty text="No sessions running in herdr." />}
+            {!snap.sessions.length && <Empty text="No sessions running in the terminal." />}
           </div>
         </SettingsSection>
 
@@ -312,11 +346,14 @@ export function SettingsPage({ section }: { section?: string }) {
           </Field>
         </SettingsSection>
 
-        <SettingsSection id="updates" title="Updates" text="New versions install by themselves and ShiftBoss restarts quietly. A copy with local edits is never touched.">
+        <SettingsSection id="updates" title="Updates" text="New versions install by themselves and ShiftBoss restarts quietly. Your sessions keep running, and the terminal follows once they are all idle. A copy with local edits is never touched.">
           <div style={{ gridColumn: '1 / -1', gap: 14 }} className="col">
             <Switch label="Install new versions automatically" on={st.autoUpdate !== false} onChange={(v) => setSt({ ...st, autoUpdate: v })}
               hint="Waits until nothing is being sent to a session." />
             <UpdateRow />
+            <Switch label="Update the terminal by itself" on={st.autoHostUpdate !== false} onChange={(v) => setSt({ ...st, autoHostUpdate: v })}
+              hint="After an update, the terminal moves to the new version once every session in it is idle: its tabs come back and Claude Code sessions resume. Nothing that is working is cut off." />
+            <TerminalUpdateRow />
           </div>
         </SettingsSection>
 

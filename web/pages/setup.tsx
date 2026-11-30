@@ -87,13 +87,13 @@ export function SetupPage() {
             <span className="dim" style={{ fontSize: 14 }}>
               {info.statusTap.configured
                 ? <>The tap is in your status line. {exact} running session{exact === 1 ? '' : 's'} report exact context and plan usage; others pick it up when they restart.</>
-                : <>Without it, ShiftBoss reads usage from herdr's footer and the weekly figure is often cut off. In <code className="mono">~/.claude/settings.json</code>, set <code className="mono">statusLine.command</code> to:</>}
+                : <>Without it, ShiftBoss reads usage from the terminal's footer and the weekly figure is often cut off. In <code className="mono">~/.claude/settings.json</code>, set <code className="mono">statusLine.command</code> to:</>}
             </span>
             {!info.statusTap.configured && <Cmd text={info.commands.statusLine} />}
           </Step>
 
           <Step n={4} title="Intake session (reads Slack and meeting notes)" state={snap.sessions.some((s) => /intake/i.test(s.name)) ? 'ok' : 'optional'}>
-            <span className="dim" style={{ fontSize: 14 }}>In a herdr tab opened in the folder you usually work in (Claude already trusts it, so there is no "trust this folder?" stop; the intake needs nothing from the ShiftBoss folder), start Claude Code with <code className="mono">--model sonnet</code>, name it with <code className="mono">/rename intake</code>, then give it this loop:</span>
+            <span className="dim" style={{ fontSize: 14 }}>In a terminal tab opened in the folder you usually work in (Claude already trusts it, so there is no "trust this folder?" stop; the intake needs nothing from the ShiftBoss folder), start Claude Code with <code className="mono">--model sonnet</code>, name it with <code className="mono">/rename intake</code>, then give it this loop:</span>
             <Cmd text={info.commands.intakeLoop} />
             <IntakeControl compact />
           </Step>
@@ -108,7 +108,7 @@ export function SetupPage() {
                   <span className="mono" style={{ fontSize: 12, color: s.exactUsage ? C.green : C.faint, minWidth: 130, textAlign: 'right' }}>{s.exactUsage ? 'exact usage' : 'usage from footer'}</span>
                 </a>
               ))}
-              {!snap.sessions.length && <Empty text="No sessions found in herdr." />}
+              {!snap.sessions.length && <Empty text="No sessions found in the terminal." />}
             </div>
           </Card>
 

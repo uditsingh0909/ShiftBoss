@@ -4,6 +4,23 @@
 import { chmodSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+/** True inside a `bun build --compile` binary (the desktop app's server), where import.meta.dir is a virtual folder. */
+export function isCompiled(): boolean {
+  const p = import.meta.path.replace(/\\/g, '/');
+  return p.startsWith('/$bunfs/') || p.includes('/~BUN/');
+}
+
+/** SHIFTBOSS_<name> from the environment, or undefined when unset or empty. */
+export function env(name: string): string | undefined {
+  const v = process.env['SHIFTBOSS_' + name];
+  return v !== undefined && v !== '' ? v : undefined;
+}
+
+/** The data folder: SHIFTBOSS_DATA_DIR (the desktop app sets it), else ./data in this checkout (as server/config.ts). */
+export function dataDir(): string {
+  return env('DATA_DIR') ?? join(import.meta.dir, '..', 'data');
+}
+
 export function configPath(): string {
   return process.env.SHIFTBOSS_CONFIG
     ?? (process.env.SHIFTBOSS_DATA_DIR ? join(process.env.SHIFTBOSS_DATA_DIR, 'shiftboss.config.json') : join(import.meta.dir, '..', 'shiftboss.config.json'));

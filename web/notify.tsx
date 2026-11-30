@@ -96,14 +96,14 @@ export function useNotifications(snap: Snapshot | null) {
 export const GROUPS: { name: string; kinds: [keyof NotifySettings, string, string][] }[] = [
   { name: 'You are needed', kinds: [
     ['needs', 'A new Needs you item', 'A session asks you to decide something, an action waits for approval, or sessions look confused in a thread.'],
-    ['blocked', 'A session needs a permission answer', 'It is blocked in herdr until you answer there.'],
+    ['blocked', 'A session needs a permission answer', 'It is blocked in the terminal until you answer there.'],
     ['promiseDue', 'A promise is overdue', 'Something you said you would do passed its due time.'],
     ['monitor', 'A monitor alert', 'A check after shipping came back bad.'],
   ] },
   { name: 'Sessions', kinds: [
     ['finished', 'A session finished its turn', 'It is waiting for its next prompt.'],
     ['stuck', 'A session is stuck or looping', 'No progress, or the same command again and again.'],
-    ['trouble', 'A session is in trouble', 'Context nearly full, tokens burning fast, or herdr lost the pane.'],
+    ['trouble', 'A session is in trouble', 'Context nearly full, tokens burning fast, or the terminal lost the pane.'],
     ['overlap', 'An overlap', 'Two sessions touch the same file, migration number or task.'],
     ['replaced', 'A replacement finished, stalled or failed', 'A session handed over to a new one.'],
   ] },
@@ -115,7 +115,7 @@ export const GROUPS: { name: string; kinds: [keyof NotifySettings, string, strin
   ] },
   { name: 'ShiftBoss', kinds: [
     ['limits', 'Usage limits', 'The 5-hour or weekly usage passed 80% or 95%.'],
-    ['system', 'Something stopped', 'herdr is not answering, or the intake went quiet for 15 minutes.'],
+    ['system', 'Something stopped', 'the terminal is not answering, or the intake went quiet for 15 minutes.'],
     ['updated', 'Updates', 'A new version is available, or one was installed.'],
   ] },
 ];

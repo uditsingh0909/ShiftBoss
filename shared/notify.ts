@@ -13,7 +13,7 @@ export function notifyItems(s: Snapshot): NotifyEvent[] {
   const out: NotifyEvent[] = [];
   for (const n of s.needs) {
     if (n.answer) continue;
-    if (n.auto) out.push({ kind: 'blocked', key: 'need:' + n.id, title: `${n.session ?? 'A session'} needs a permission answer`, body: cut(n.title + ' · answer it in herdr'), route: route('needs') });
+    if (n.auto) out.push({ kind: 'blocked', key: 'need:' + n.id, title: `${n.session ?? 'A session'} needs a permission answer`, body: cut(n.title + ' · answer it in the terminal'), route: route('needs') });
     else out.push({ kind: 'needs', key: 'need:' + n.id, title: 'Needs you: ' + cut(n.title, 80), body: cut([n.kind, n.session].filter(Boolean).join(' · ') + (n.body ? ' — ' + n.body : '')), route: route('needs') });
   }
   for (const h of s.health) {
@@ -48,7 +48,7 @@ export function notifyItems(s: Snapshot): NotifyEvent[] {
   }
   for (const h of s.health) {
     if (h.verdict !== 'heavy' && h.verdict !== 'burning' && h.verdict !== 'lost') continue;
-    const what = h.verdict === 'heavy' ? 'is nearly out of context' : h.verdict === 'burning' ? 'is using tokens fast' : 'was lost by herdr';
+    const what = h.verdict === 'heavy' ? 'is nearly out of context' : h.verdict === 'burning' ? 'is using tokens fast' : 'was lost by the terminal';
     out.push({ kind: 'trouble', key: `health:${h.session}:${h.verdict}`, title: `${h.session} ${what}`, body: cut(h.title + (h.suggest ? ' · ' + h.suggest : '')), route: route('session', h.session) });
   }
   for (const t of s.tasks) {
@@ -77,7 +77,7 @@ export function notifyItems(s: Snapshot): NotifyEvent[] {
     if (level) out.push({ kind: 'limits', key: `limit:${name}:${level}`, title: `${name} usage passed ${level}%`, body: `At ${Math.round(pct)}%${lim.estimate ? ' (estimate)' : ''}.`, route: route('') });
   }
   if (s.update?.latest && s.update.behind > 0) out.push({ kind: 'updated', key: 'available:' + s.update.latest.sha, title: 'A new ShiftBoss version is available', body: cut(s.update.latest.subject), route: route('settings') });
-  if (s.herdrOk === false) out.push({ kind: 'system', key: 'herdr:down', title: 'herdr is not answering', body: cut(s.herdrError ?? 'ShiftBoss cannot see your sessions.'), route: route('') });
+  if (s.terminalOk === false) out.push({ kind: 'system', key: 'herdr:down', title: 'the terminal is not answering', body: cut(s.terminalError ?? 'ShiftBoss cannot see your sessions.'), route: route('') });
   const ist = s.intakeState;
   if (ist && !ist.paused && ist.lastBeginAt && Date.parse(s.now) - Date.parse(ist.lastBeginAt) > 15 * 60e3)
     out.push({ kind: 'system', key: 'intake:quiet:' + ist.lastBeginAt, title: 'The intake went quiet', body: 'No check-in for 15 minutes. Its session may have stopped.', route: route('intake') });

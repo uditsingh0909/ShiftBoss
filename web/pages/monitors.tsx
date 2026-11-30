@@ -83,7 +83,7 @@ function MonitorSession({ data }: { data: List }) {
       <Dot color={s.status === 'blocked' ? C.amber : C.green} blink={s.status === 'working'} />
       <span className="label">Monitor session</span>
       <a className="mono" href={href('session', s.name)}>{s.name}</a>
-      <span className="faint" style={{ fontSize: 13 }}>{s.status === 'blocked' ? 'is waiting on a prompt in herdr: checks wait until you answer it there' : s.status === 'working' ? 'is checking' : 'is ready for the next check'}</span>
+      <span className="faint" style={{ fontSize: 13 }}>{s.status === 'blocked' ? 'is waiting on a prompt in the terminal: checks wait until you answer it there' : s.status === 'working' ? 'is checking' : 'is ready for the next check'}</span>
     </div>
   );
   return (
@@ -96,7 +96,7 @@ function MonitorSession({ data }: { data: List }) {
         <div className="col" style={{ gap: 8, maxWidth: 560 }}>
           <label htmlFor="mon-cwd" className="label">Folder to start it in</label>
           <Pick id="mon-cwd" free value={cwd} onChange={setCwd} placeholder="C:/path/to/a/folder/Claude/trusts" options={folders.map((d) => ({ value: d }))} />
-          <span className="faint" style={{ fontSize: 12 }}>Pick a folder Claude already trusts, such as one your sessions work in. A new folder asks "trust this folder?" in herdr; only you answer that.</span>
+          <span className="faint" style={{ fontSize: 12 }}>Pick a folder Claude already trusts, such as one your sessions work in. A new folder asks "trust this folder?" in the terminal; only you answer that.</span>
         </div>
       )}
       <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>

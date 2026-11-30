@@ -5,8 +5,8 @@ how to change the code without breaking what it promises.
 
 ## What ShiftBoss is
 
-A local control room for Claude Code sessions running in [herdr](https://herdr.dev). One Bun process
-polls herdr, the session transcripts and the status line every 2 s, keeps tasks / decisions / promises
+A local control room for Claude Code sessions running in its own built-in terminal (or, for sessions started
+before 0.2, [herdr](https://herdr.dev)). One Bun process polls the terminal, the session transcripts and the status line every 2 s, keeps tasks / decisions / promises
 in SQLite, and streams a live snapshot to a React UI over server-sent events. Sessions report into it
 through MCP tools or the `shiftboss` CLI, both thin clients of the same local HTTP API.
 
@@ -19,14 +19,19 @@ anywhere but the one upgrade section in the README.
 | Path | What |
 |---|---|
 | `server/index.ts` | Entry point. Binds `127.0.0.1` only, runs the promise backfill, starts the engine |
-| `server/engine.ts` | The poll loop: herdr, transcripts, status line, auto "needs you" for blocked panes, answer sending, dispatch, releases, GitHub moves |
+| `server/engine.ts` | The poll loop: the terminal, transcripts, status line, auto "needs you" for blocked panes, answer sending, dispatch, releases, GitHub moves |
 | `server/transcripts.ts` | Incremental reader for `~/.claude/projects/<slug>/<session>.jsonl` (new bytes only; first read = last 4 MB) |
-| `server/statusline.ts` | Exact usage from `data/status/<session>.json` (the tap), else parsed from herdr's footer |
+| `server/statusline.ts` | Exact usage from `data/status/<session>.json` (the tap), else parsed from the terminal's footer |
 | `server/analysis.ts` | Pure health and overlap rules |
 | `server/github.ts` | PR → task links and "does dev/prod run this merge" checks |
 | `server/db.ts` | SQLite store and in-place migrations |
 | `server/api.ts` | HTTP API |
-| `server/herdr.ts` | herdr CLI wrapper |
+| `server/terminal/` | The terminal runtime behind `TerminalDriver` (`driver.ts`, the one door: import only it): `combined.ts` (the default: built-in for new sessions, herdr's running sessions kept), `herdr.ts` (`SHIFTBOSS_TERMINAL=herdr`), `stub.ts` (TEST ONLY, `SHIFTBOSS_TERMINAL=stub`), and `builtin/` (`docs/TERMINAL-CORE.md`): `host.ts` the detached pty host, `vt.ts` the headless screen, `status.ts` the status rules, `workspaces.ts`, `shell.ts` (the person's shell and the `claude` shim that makes Claude Code typed by hand a session), `layout.ts` (what comes back after a restart), `named.ts` (named terminals), `handover.ts` (replacing an older host after an update), `attach.ts` (`shiftboss attach`, `terminal ls`), `check.ts` / `speed.ts` (self-checks) |
+| `server/terminal/prompt.ts`, `form.ts` | Pure: a Claude Code prompt read from a pane's visible screen (permission prompt or question, its choices, `sure`, `multi`), Claude's question form; the host uses them again right before `choose` / `form` types. `test/prompt.test.ts`, `test/prompt-answer.test.ts` |
+| `server/move.ts` | Pure rules for moving sessions off herdr into the built-in terminal; `Engine.moveSessions` runs the move |
+| `server/hostupdate.ts` | After an update: hands an older terminal host over to this version's once every session is idle (`autoHostUpdate`); `shiftboss terminal update` |
+| `server/entry.ts` | The compiled server's entry (desktop): also runs the terminal host (`__terminal-host`) and `attach` |
+| `cli/terminal.ts` | `shiftboss attach` and `shiftboss terminal ls\|stop\|update\|check\|speed\|move\|delete`, `shiftboss terminals` |
 | `server/panes.ts` | Pure rules for sharing herdr tabs: which tab a new session joins, which pane to split, tab names, the Tidy plan |
 | `shared/floor.ts` | The Floor's rules: who sits where (pods per lane, lead office, ops desk, lounge for idle), desk states, KPIs |
 | `web/floor/scene.ts` | The Floor: the three.js office (loaded only on that page), rebuilt when someone moves, updated in place otherwise |
@@ -77,8 +82,23 @@ These are product promises. Do not weaken them without the owner asking.
 
 - **Local only.** The server binds `127.0.0.1`. Every non-GET request needs the header `X-ShiftBoss: 1`
   (a page on another origin cannot send it without a preflight we never allow). Do not add CORS.
-- **Never answer a permission prompt.** A blocked pane becomes a "needs you" item; answering it only
-  *focuses* the herdr pane. No code path may send keys that approve a Claude Code permission prompt.
+- **Only the owner answers a prompt in the terminal.** A blocked pane becomes a "needs you" item carrying the prompt
+  read from its screen (`server/terminal/prompt.ts`). Its choices are answered by exactly one path besides the
+  terminal itself: the owner's own click in the dashboard (no `x-shiftboss-by`, no `by` in the body: never CLI
+  `--as-owner`, MCP or a session, whatever the delegate setting). Never the lead, a session, a prompt, an interrupt or
+  anything ShiftBoss decides itself. Only when the prompt was read with confidence (`sure`), takes one choice (not
+  `multi`), and the pane's terminal can type it (`canChoose`; `remote` on the need). The item is closed before
+  anything is typed (one answer applies once); then the host reads the screen again and types the option's digit only
+  if it shows that very prompt, otherwise nothing. Every other key to a blocked pane is refused (`refuseKeys`).
+- **The terminal runtime is behind `TerminalDriver`.** Import `server/terminal/driver` only; never import a runtime's
+  module or spawn its binary elsewhere (`test/terminal.test.ts` enforces it). User-facing text says "the terminal",
+  not herdr, except where it means herdr itself (moving sessions off it, its workspace setting). Every driver sends
+  keys only through `refuseKeys` and types prompts only as `promptText`; the built-in host checks both again against
+  the live screen right before each write, and only `shiftboss attach` (the owner's keyboard) writes unguarded. The
+  one line the host types by itself is `claude --resume <session id>` into a shell it just brought back after a
+  restart, built by `resumeCommand` from a UUID and a known model name only. ShiftBoss stops the host by itself only
+  to hand it over to a newer one after an update (`builtin/handover.ts`), only while every session is idle or done,
+  every shell at its prompt and nobody typing; `autoHostUpdate: false` turns that off.
 - **Never post as the user.** Approving a Slack draft asks the owning session to post it; the daily
   report is copied, not sent. The only thing ShiftBoss posts itself is its optional Slack bot
   (`server/slack.ts`): as the bot, only to the DM and channel the owner set, only ShiftBoss's own alert
@@ -117,8 +137,11 @@ These are product promises. Do not weaken them without the owner asking.
   within ~3 s. Don't start a second copy. Server changes need that restart; for `web/` changes a page reload
   is enough under `bun run dev`.
 - **Windows shells**: Git Bash rewrites arguments that start with `/` into paths. When sending slash
-  commands to a pane (`herdr agent prompt <pane> "/exit"`), set `MSYS_NO_PATHCONV=1`.
-- **herdr names**: a pane's `name` (from `herdr agent rename`) wins over its terminal title.
+  commands to a herdr pane (`herdr agent prompt <pane> "/exit"`), set `MSYS_NO_PATHCONV=1`.
+- **Names**: a pane's `name` (from `renameAgent`) wins over its terminal title.
+- **Tests and the live terminal**: the real-host tests in `test/terminal-core.test.ts` and `test/stage7.test.ts` start
+  their own hosts in throwaway folders. Run `bun test` with `SHIFTBOSS_DATA_DIR` and `HOME` pointing at a scratch
+  folder, so nothing touches your own install.
 - **Lead session**: `settings.leadSession` is a base name; `resolveLead` picks the highest
   `name-vN` running, so a replaced lead takes over the big card automatically.
 - **Compiled server** (`bun build --compile`): `import.meta.dir` is virtual there, so the desktop app

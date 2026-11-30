@@ -9,7 +9,7 @@
 //   --mcp           register the shiftboss MCP server for every Claude session (claude mcp add, user scope)
 //   --status-line   put the usage tap in front of the status line (~/.claude/settings.json, backed up first)
 //   --startup       start ShiftBoss at login (Windows Startup folder)
-//   --intake        start the intake session in a new herdr tab
+//   --intake        start the intake session in a new terminal tab
 //   --intake-cwd D  the folder to start it in: the folder the setting-up Claude session runs in (already trusted).
 //                   Without it: the lead session's folder, and only then the ShiftBoss folder (which asks "trust this folder?")
 // Other flags: --owner NAME  --workspace W  --lead SESSION  --port N  --json
@@ -18,6 +18,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+
+import { checkRuntimeSync, runtimeLine } from '../server/terminal/driver';
+import { loadConfig } from '../server/config';
 
 const REPO = resolve(import.meta.dir, '..').replace(/\\/g, '/');
 const WIN = process.platform === 'win32';
@@ -37,10 +40,9 @@ const has = (cmd: string, a = ['--version']) => sh(cmd, a, 15000);
 
 // ---------- 1. prerequisites
 log('bun', true, process.versions.bun ?? 'unknown');
-const herdr = has('herdr', ['agent', 'list']);
-let sessionCount = 0;
-try { sessionCount = (JSON.parse(herdr.out).result?.agents ?? []).filter((a: any) => a.agent === 'claude').length; } catch { /* not JSON */ }
-log('herdr', herdr.ok, herdr.ok ? `${sessionCount} Claude session(s) running` : 'not answering: start herdr, then run this again');
+const runtime = checkRuntimeSync(loadConfig());
+const sessionCount = runtime.agents;
+log('terminal', runtime.answering, runtime.answering ? (runtime.agents ? `${runtime.agents} Claude session(s) running` : `ready (${runtime.detail})`) : runtimeLine(runtime)!);
 const claude = has('claude');
 log('claude', claude.ok, claude.ok ? claude.out.split('\n')[0] : 'Claude Code not found on PATH');
 const gh = has('gh', ['auth', 'status']);
@@ -159,8 +161,8 @@ if (running) {
     const where = cwd === given ? 'your Claude session\'s folder' : cwd === lead?.cwd ? `the lead session's folder (${lead.name})` : 'the ShiftBoss folder';
     try {
       await api('POST', '/api/sessions/spawn', { name: 'intake', cwd, model: 'sonnet', prompt: o.setup.commands.intakeLoop });
-      log('intake session', true, `starting in a new herdr tab, in ${where}: ${cwd}` + (cwd === REPO
-        ? '. Claude has not opened this folder before, so the tab asks "trust this folder?": answer it in herdr (pass --intake-cwd <your project folder> to avoid it)'
+      log('intake session', true, `starting in a new terminal tab, in ${where}: ${cwd}` + (cwd === REPO
+        ? '. Claude has not opened this folder before, so the tab asks "trust this folder?": answer it in the terminal (pass --intake-cwd <your project folder> to avoid it)'
         : ''));
     } catch (e) { log('intake session', false, (e as Error).message); }
   } else log('intake session', !!o.intake.running, o.intake.running ? `${o.intake.running} running` : 'not running (optional: add --intake; it needs the Slack connector, and Gmail for meeting notes)');

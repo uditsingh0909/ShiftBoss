@@ -37,9 +37,9 @@ function Palette({ onClose }: { onClose: () => void }) {
       { group: 'Do', label: 'New monitor', meta: 'watch something you shipped for a few days', to: href('monitors') },
       { group: 'Go to', label: 'Connect', meta: 'MCP tools, status line, intake setup', to: href('setup') },
       { group: 'Do', label: 'Get started', meta: 'set up, bring in current work', to: href('welcome') },
-      { group: 'Do', label: 'Bring sessions into herdr', meta: 'from the CLI, TUI or desktop app', to: href('welcome') },
+      { group: 'Do', label: 'Bring sessions into the terminal', meta: 'from the CLI, TUI or desktop app', to: href('welcome') },
       { group: 'Do', label: 'New task', meta: 'into the inbox', to: href('tasks', 'new') },
-      { group: 'Do', label: 'New session', meta: 'Claude Code in a new herdr tab', to: href('sessions') },
+      { group: 'Do', label: 'New session', meta: 'Claude Code in a new terminal tab', to: href('sessions') },
     ];
     for (const s of snap?.sessions ?? []) all.push({ group: 'Sessions', label: s.name, meta: `${s.status} · ctx ${Math.round(s.contextPct)}%`, to: href('session', s.name) });
     for (const t of snap?.tasks ?? []) all.push({ group: 'Tasks', label: `${t.id} · ${t.title}`, meta: t.session ?? 'unassigned', to: href('task', t.id) });
@@ -136,9 +136,9 @@ function App() {
   return (
     <SnapshotCtx.Provider value={snap}>
       <AppFrame top={top ?? ''} connected={connected} onSearch={() => setPalette(true)}>
-        {snap && !snap.herdrOk && (
+        {snap && !snap.terminalOk && (
           <div role="alert" className="row" style={{ gap: 10, justifyContent: 'center', padding: '10px 16px', borderBottom: '1px solid rgba(255,90,79,0.3)', fontSize: 13 }}>
-            <Dot color={C.red} /> herdr is not answering: {snap.herdrError ?? 'unknown error'}
+            <Dot color={C.red} /> the terminal is not answering: {snap.terminalError ?? 'unknown error'}
           </div>
         )}
         {!connected && snap && <div role="status" className="mono faint" style={{ textAlign: 'center', padding: 8, fontSize: 12 }}>Reconnecting…</div>}

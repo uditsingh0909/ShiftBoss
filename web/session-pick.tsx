@@ -1,6 +1,6 @@
 // The session picker used wherever a task gets a session (task cards, the task page, New task, Promises).
 // Besides the running sessions it offers "New session for this task…": a short form (name, folder, model),
-// then ShiftBoss starts the session in herdr with the task's brief as its first prompt and assigns the task.
+// then ShiftBoss starts the session in the terminal with the task's brief as its first prompt and assigns the task.
 import { useState } from 'react';
 import { resolveLead, taskSessionName } from '../shared/types';
 import { act, api, Pick, useSnap } from './lib';
@@ -46,7 +46,7 @@ export function NewSessionForm({ task, onDone, onStart, compact }: {
         <button type="button" className="pill sm w" disabled={!ok} onClick={() => void start()}>Start session</button>
         <button type="button" className="pill sm" onClick={onDone}>Cancel</button>
         {name && snap.sessions.some((s) => s.name === name) && <span className="amber" style={{ fontSize: 12 }}>{name} is already running</span>}
-        <span className="faint" style={{ fontSize: 12 }}>A folder Claude has not opened before asks "trust this folder?" in herdr; answer it there.</span>
+        <span className="faint" style={{ fontSize: 12 }}>A folder Claude has not opened before asks "trust this folder?" in the terminal; answer it there.</span>
       </div>
     </div>
   );

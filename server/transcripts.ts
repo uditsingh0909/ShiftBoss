@@ -6,13 +6,17 @@ import type { OutputLine } from '../shared/types';
 
 const INITIAL_TAIL = 4 * 1024 * 1024; // first read: last 4 MB only
 
-export interface ToolCall { at: number; name: string; key: string; files: string[] }
+/** `bg`: started with run_in_background (a Bash command or an agent that may outlive the turn). */
+export interface ToolCall { at: number; name: string; key: string; files: string[]; bg?: boolean }
 /** A session made a scheduled job (CronCreate) newer than its last CronDelete: closing it would drop the job. */
 export function holdsScheduledJob(tools: ToolCall[], nowMs = Date.now()): boolean {
   let made = 0, deleted = 0;
   for (const t of tools) { if (t.name === 'CronCreate') made = Math.max(made, t.at); else if (t.name === 'CronDelete') deleted = Math.max(deleted, t.at); }
   return made > deleted && nowMs - made < 7 * 864e5;
 }
+
+/** A question Claude asked with its question tool (AskUserQuestion), as written. `preview`: an option shows a preview. */
+export interface AskedQuestion { question: string; header?: string; multiSelect: boolean; options: { label: string; description?: string }[]; preview?: true }
 
 export interface TranscriptState {
   path: string;
@@ -31,6 +35,11 @@ export interface TranscriptState {
   /** Chat turns: a prompt marked as a chat message, and the assistant text that answers it (until the next prompt). */
   chat: { key: string; at: number; role: 'you' | 'lead'; text: string }[];
   chatOpen?: boolean;
+  /**
+   * A question Claude asked with its question tool (AskUserQuestion) that has no answer yet: it waits on the person.
+   * Read from the transcript, so it is known for a session in any terminal, whatever that terminal reports.
+   */
+  asking?: { id: string; at: number; questions: AskedQuestion[] } | null;
 }
 
 /** The chat marker; a copy of shared CHAT_MARK so this file stays free of UI types. */
@@ -86,8 +95,19 @@ export function applyLine(st: TranscriptState, raw: string) {
     }
     for (const c of Array.isArray(m.content) ? m.content : []) {
       if (c?.type === 'tool_use') {
+        if (c.name === 'AskUserQuestion' && !d.isSidechain && Array.isArray(c.input?.questions)) {
+          st.asking = {
+            id: String(c.id ?? ''), at: at ?? Date.now(),
+            // One more question and option than a form may have, so a form too big is seen as such (formOf), never cut.
+            questions: c.input.questions.slice(0, 5).map((q: any) => ({
+              question: String(q?.question ?? '').slice(0, 2000), header: q?.header ? String(q.header).slice(0, 200) : undefined, multiSelect: q?.multiSelect === true,
+              options: (Array.isArray(q?.options) ? q.options : []).slice(0, 9).map((o: any) => ({ label: String(o?.label ?? '').slice(0, 201), description: o?.description ? String(o.description).slice(0, 500) : undefined })),
+              ...((Array.isArray(q?.options) ? q.options : []).some((o: any) => o?.preview !== undefined && o?.preview !== null) ? { preview: true } : {}),
+            })),
+          };
+        }
         const s = summarize(c.name, c.input);
-        if (at) st.tools.push({ at, name: c.name, key: s.key, files: s.files });
+        if (at) st.tools.push({ at, name: c.name, key: s.key, files: s.files, ...(c.input?.run_in_background ? { bg: true } : {}) });
         st.lines.push({ ts: at ?? Date.now(), at: new Date(at ?? Date.now()).toISOString(), kind: 'tool', text: s.text });
       } else if (c?.type === 'text' && c.text?.trim()) {
         if (st.chatOpen && !d.isSidechain) {
@@ -101,6 +121,7 @@ export function applyLine(st: TranscriptState, raw: string) {
   } else if (d.type === 'user' && m && typeof m === 'object' && !d.isMeta) {
     const content = m.content;
     if (Array.isArray(content) && content.some((c: any) => c?.type === 'tool_result')) {
+      if (st.asking && content.some((c: any) => c?.type === 'tool_result' && String(c.tool_use_id ?? '') === st.asking!.id)) st.asking = null; // answered
       const r = content.find((c: any) => c?.type === 'tool_result');
       const t = textOf(r?.content).replace(/\s+/g, ' ').trim();
       if (t) st.lines.push({ ts: at ?? Date.now(), at: new Date(at ?? Date.now()).toISOString(), kind: 'out', text: t.slice(0, 200) });
@@ -110,6 +131,7 @@ export function applyLine(st: TranscriptState, raw: string) {
         st.chatOpen = t.startsWith(CHAT_MARK);
         if (st.chatOpen) st.chat.push({ key: 'q:' + (d.uuid ?? at ?? Date.now()), at: at ?? Date.now(), role: 'you', text: t.slice(CHAT_MARK.length).trim() });
         if (st.chat.length > 200) st.chat.splice(0, st.chat.length - 200);
+        st.asking = null; // the person typed something new: the question was set aside
       }
       if (t && !t.startsWith('<')) st.lines.push({ ts: at ?? Date.now(), at: new Date(at ?? Date.now()).toISOString(), kind: 'you', text: t.replace(/\s+/g, ' ').slice(0, 300) });
     }
@@ -208,4 +230,17 @@ export function heatOf(st: TranscriptState | null, loopKeys: Set<string>): numbe
     if (ago >= 0 && ago < 3600e3 && loopKeys.has(t.key)) out[29 - Math.floor(ago / 120e3)] = -1;
   }
   return out;
+}
+
+/**
+ * A question Claude is still waiting on (its question tool), as a need's prompt: the question and its options as
+ * written. Several questions, or several options at once, are `multi`. Read from the transcript, never `remote`: only
+ * a read of the pane's screen makes it answerable from the dashboard.
+ */
+export function askingPrompt(a: NonNullable<TranscriptState['asking']>): import('../shared/types').NeedPrompt {
+  const first = a.questions[0];
+  const multi = a.questions.length > 1 || a.questions.some((q) => q.multiSelect);
+  const question = a.questions.length > 1 ? a.questions.map((q, i) => `${i + 1}. ${q.question}`).join('\n') : first?.question ?? '';
+  const choices = (first?.options ?? []).map((o, i) => ({ n: i + 1, label: o.label, kind: 'allow' as const, ...(o.description ? { description: o.description } : {}) }));
+  return { type: 'question', title: a.questions.length > 1 ? a.questions.map((q) => q.header ?? '').filter(Boolean).join(' · ') : first?.header ?? '', question, detail: '', choices, multi, sure: true, remote: false };
 }

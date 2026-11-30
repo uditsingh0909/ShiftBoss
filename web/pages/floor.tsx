@@ -180,7 +180,7 @@ function Detail({ snap, model, scope, selected, onBack, onPick }: { snap: Snapsh
         {d.lastTool && <div className="fl-cell"><span>Doing now</span><div className="mono ellipsis">{d.lastTool}</div></div>}
         <div className="fl-term mono">{(d.lines.length ? d.lines.slice(-5) : ['no output yet']).map((l, i) => <div key={i} className="ellipsis">{l}</div>)}</div>
         <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="pill sm w" onClick={() => void api('POST', `/api/sessions/${encodeURIComponent(d.name)}/focus`).then(() => toast('Opened in herdr'), (e) => toast((e as Error).message))}>Open in herdr</button>
+          <button type="button" className="pill sm w" onClick={() => void api('POST', `/api/sessions/${encodeURIComponent(d.name)}/focus`).then(() => toast('Opened in terminal'), (e) => toast((e as Error).message))}>Open in terminal</button>
           <a className="pill sm" href={href('session', d.name)}>Session page</a>
         </div>
       </section>
@@ -206,7 +206,7 @@ function Detail({ snap, model, scope, selected, onBack, onPick }: { snap: Snapsh
             <em className="mono" style={{ color: d.cacheRead >= (t.cacheReplaceM ?? 500) * 1e6 ? 'var(--red)' : d.cacheRead >= (t.cacheWarnM ?? 300) * 1e6 ? 'var(--amber)' : undefined }}>{fmtCache(d.cacheRead)}</em>
           </button>
         ))}
-        {!list.length && <span className="faint" style={{ fontSize: 13 }}>No sessions running in herdr.</span>}
+        {!list.length && <span className="faint" style={{ fontSize: 13 }}>No sessions running in the terminal.</span>}
       </div>
       {worn.length > 0 && (
         <div className="fl-worn">
@@ -218,7 +218,7 @@ function Detail({ snap, model, scope, selected, onBack, onPick }: { snap: Snapsh
         </div>
       )}
       <div className="fl-actions">
-        <button type="button" className="pill xs" onClick={() => run('/api/herdr/tidy', {}, 'Tidied herdr tabs')}>Tidy herdr tabs</button>
+        <button type="button" className="pill xs" onClick={() => run('/api/herdr/tidy', {}, 'Tidied terminal tabs')}>Tidy terminal tabs</button>
         <button type="button" className="pill xs" onClick={() => run('/api/intake/run', {}, 'Intake is checking now')}>Run intake check</button>
         <a className="pill xs" href={href()}>Open Sessions</a>
       </div>
@@ -243,7 +243,7 @@ function Needs({ snap, inScope, scoped }: { snap: Snapshot; inScope: (n: string 
             <div className="r"><i className={'dot' + (it.n.auto ? ' pulse' : '')} style={{ background: it.n.auto ? 'var(--red)' : 'var(--amber)' }} /><b className="ellipsis">{it.n.session ?? it.n.kind}</b><small>{it.n.kind} · {clockTime(it.n.createdAt)}</small></div>
             <p>{it.n.title}</p>
             <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>{it.n.auto
-              ? <button type="button" className="pill sm w" onClick={() => void answer(it.n.id, 'open')}>Open in herdr</button>
+              ? <button type="button" className="pill sm w" onClick={() => void answer(it.n.id, 'open')}>Open in terminal</button>
               : it.n.answers.slice(0, 3).map((a, i) => <button key={a} type="button" className={'pill sm' + (i === 0 ? ' w' : '')} onClick={() => void answer(it.n.id, a)}>{a}</button>)}</div>
           </div>
         ) : (
