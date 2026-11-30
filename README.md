@@ -1,19 +1,21 @@
 # ShiftBoss
 
-A local control room for a team of [Claude Code](https://claude.com/claude-code) sessions running in
-[herdr](https://herdr.dev).
+A local control room for a team of [Claude Code](https://claude.com/claude-code) sessions, with a terminal of its
+own to run them in. Sessions already running in [herdr](https://herdr.dev) are seen too, and can move over.
 
 When you run eight or ten Claude sessions at once, the hard part stops being the code. It becomes
 knowing which session is stuck, which one is waiting on a permission prompt, which one is about to run
 out of context, what each one is working on, and what you promised people in Slack. ShiftBoss puts all of
 that on one page, live, and keeps the work list so sessions can report into it.
 
-It runs on your machine, listens on `127.0.0.1` only, and never answers a permission prompt or posts
-anything on your behalf.
+It runs on your machine, listens on `127.0.0.1` only, and never answers a permission prompt or posts anything on
+your behalf: a prompt is answered only by you, in the terminal or with a click in the dashboard.
 
 - [What it does](#what-it-does)
 - [What HeyJason adds](#what-heyjason-adds)
 - [How it works](#how-it-works)
+- [The built-in terminal](#the-built-in-terminal)
+- [Scripting](#scripting)
 - [Requirements](#requirements)
 - [Install](#install)
 - [Configuration](#configuration)
@@ -36,7 +38,8 @@ anything on your behalf.
 
 **Sees, without anyone reporting:**
 
-- Every Claude session in herdr and its state: working, idle, finished, or waiting on a permission prompt.
+- Every Claude session and its state: working, idle, finished, or waiting on a permission prompt (with the prompt's
+  question and choices, read from its screen).
 - Each session's context use, plus your 5-hour and weekly plan usage.
 - What each session last said and ran, the files it edited, and the PRs it opened.
 - How fresh each session's handoff file is.
@@ -69,7 +72,8 @@ several computers in one view, and a lead per workspace.
 ## How it works
 
 ```
- herdr ──────────────┐
+ terminal (built-in, │
+   or herdr) ────────┐
  transcripts (.jsonl)├──► engine (every 2 s) ──► SQLite (data/shiftboss.db) ──► HTTP API ──► web UI (live, SSE)
  status line tap ────┤         │                                                 ▲
  GitHub (gh) ────────┘         └── health, overlaps, dispatch, GitHub moves       │
@@ -79,32 +83,70 @@ several computers in one view, and a lead per workspace.
 
 | What you see | Where it comes from |
 |---|---|
-| Sessions and their state | `herdr agent list`, every 2 seconds |
+| Sessions and their state | The built-in terminal's host (and `herdr agent list` for sessions still in herdr), every 2 seconds and at once on a change |
 | Output, tools run, files edited, tokens, PRs | The session's transcript, `~/.claude/projects/<project>/<session-id>.jsonl`, read incrementally (only new bytes each poll; the first read takes the last 4 MB) |
-| Context %, 5-hour and weekly usage | Claude Code's status line input via the [tap](#exact-usage-numbers); otherwise parsed from the footer herdr shows |
+| Context %, 5-hour and weekly usage | Claude Code's status line input via the [tap](#exact-usage-numbers); otherwise parsed from the footer the terminal shows |
 | Tasks, needs, promises, intake, audit, decisions | ShiftBoss's own SQLite database, written through the API, the MCP tools and the CLI |
 | Automatic task moves | `gh pr view` for each PR seen in a transcript, and GitHub's compare API against the deployed versions |
 
 Everything is one Bun process: the engine, the API and the web UI. There is no cloud service and no
 account.
 
+## The built-in terminal
+
+ShiftBoss runs your sessions in a terminal of its own: a small host process per data folder that keeps every shell
+and Claude Code session running while ShiftBoss itself restarts or updates.
+
+- **`shiftboss tui`** (or plain `shiftboss` at a terminal) shows it full screen, right where you typed it: your
+  workspaces (one per folder) and every session on the left, the current workspace's tabs on top, split panes,
+  right-click menus, the mouse, copy mode, Go to (`Ctrl+b g`), your own key bindings and themes. `Ctrl+b ?` lists
+  the keys. Leaving it keeps everything running.
+- **Claude Code typed by hand** in one of its shells becomes a session on the board.
+- **After a restart** of the computer its tabs come back and their Claude Code sessions resume.
+- **After an update** the terminal moves to the new version by itself once every session in it is idle, every
+  shell is at its prompt and nobody is typing (Settings → Updates; `shiftboss terminal update`).
+- `shiftboss attach <name>` looks at and types into one session; `shiftboss terminal ls` lists them;
+  `shiftboss terminal check` tries the terminal on this computer in a throwaway folder.
+- **Named terminals**: `shiftboss tui --terminal <name>` opens a set of workspaces and tabs of its own.
+
+## Scripting
+
+Everything is scriptable from your shell, with exit codes and `--json`:
+
+```bash
+shiftboss prompt api "run the tests" --wait --timeout 10m   # waits until it is idle, done or blocked
+shiftboss wait api --match "tests passed" --timeout 5m        # waits for text in its pane
+shiftboss events --type session.*,need.*                      # a typed event stream, one line each
+shiftboss sessions --json
+shiftboss workspace create --cwd ~/src/app                    # the terminal's layout: workspace|tab|pane …
+shiftboss pane split p3 --direction down
+shiftboss worktree create --cwd ~/src/app --branch fix-login  # a git worktree, opened as a workspace
+shiftboss api schema                                          # the routes, as an OpenAPI document
+eval "$(shiftboss completion bash)"                           # also zsh, fish, powershell
+```
+
+Layout and worktree commands are yours: from your own shell they act as you; a Claude Code session needs
+`--as-owner` and the owner's "Claude can make my decisions" setting. Every command has an MCP tool that does the same
+(`mcp/parity.ts` lists them side by side).
+
 ## Requirements
 
 | Tool | Why | Check |
 |---|---|---|
 | [Bun](https://bun.sh) 1.2 or newer | Runs the server, the CLI and the MCP server | `bun --version` |
-| [herdr](https://herdr.dev) 0.9 or newer | ShiftBoss reads your sessions from it. 0.9 is the version that refuses to type into a pane waiting on a permission prompt, which ShiftBoss relies on | `herdr --version`, `herdr agent list` |
+| [herdr](https://herdr.dev) 0.9 or newer (optional) | Only for sessions you already run in herdr. ShiftBoss runs new sessions in its own terminal | `herdr --version` |
 | [Claude Code](https://claude.com/claude-code) | The sessions themselves | `claude --version` |
 | [GitHub CLI](https://cli.github.com) (optional) | Automatic task moves (PR open, On dev, Live) | `gh auth status` |
 
-Tested on Windows 11 (Git Bash) with Bun 1.4. It should run on macOS and Linux; the login-startup
+The built-in terminal has had its real runs on Linux. On Windows and macOS an installed herdr stays the terminal until
+`shiftboss terminal check` has passed on that computer; without herdr the built-in one is used. The login-startup
 launcher below is Windows-only.
 
 ## Setup guide
 
 ### The quick way: let Claude Code do it
 
-Paste this into Claude Code (any session, on the machine that runs herdr):
+Paste this into Claude Code (any session, on the machine ShiftBoss will run on):
 
 ```
 Set up ShiftBoss for me: https://github.com/uditsingh0909/ShiftBoss — clone it and follow its SETUP.md.
@@ -115,15 +157,14 @@ and starts ShiftBoss, then brings in the work your sessions are already doing. O
 <http://127.0.0.1:4400/welcome> to watch each step tick off, or take over there at any point. The same
 steps are in the CLI (`shiftboss setup …`) and the MCP tools (`setup_status`, `onboarding_ask`, …).
 
-### Not using herdr yet?
+### Sessions you already run
 
-ShiftBoss watches sessions through herdr. If you run Claude Code on its own (the CLI, the TUI or the desktop app),
-your sessions can move into herdr with nothing lost, because Claude keeps each session's history:
-
-- **Get started → "Not on herdr yet? Bring your sessions in"** lists recent sessions that are not in herdr. Tick
-  them, close their old windows, and press Open: each reopens in its own herdr tab with `claude --resume`.
-- Or the CLI: `shiftboss session outside`, then `shiftboss session bring-in <session-id>`.
-- Or by hand: in a herdr tab, `cd` to the project and run `claude --resume`, then `/rename <name>`.
+- **In herdr:** they show up as they are. `shiftboss terminal move --all` (or Settings → Automation → Move herdr
+  sessions) brings each idle one into ShiftBoss's terminal with `claude --resume`: the same Claude session, name,
+  tasks and folder, and its tab and workspace names. A busy session waits until it is idle.
+- **Outside any terminal** (the plain CLI, the TUI or the desktop app): **Get started → "Bring your sessions in"**
+  lists recent ones. Tick them, close their old windows, and press Open: each reopens in ShiftBoss's terminal with
+  `claude --resume`. Or `shiftboss session outside`, then `shiftboss session bring-in <session-id>`.
 
 Plain chats in the Claude desktop app are not Claude Code sessions, so there is nothing to watch; adding the
 shiftboss MCP server to the desktop app still gives you the task board, Needs you and promises.
@@ -135,8 +176,7 @@ About 15 minutes from a fresh clone to a full board. Each step says how to check
 
 #### Before you start
 
-- [ ] Bun, herdr and Claude Code are installed (see [Requirements](#requirements)).
-- [ ] herdr is running and `herdr agent list` prints your sessions.
+- [ ] Bun and Claude Code are installed (see [Requirements](#requirements)).
 - [ ] Optional: `gh auth status` works (automatic PR open / On dev / Live moves).
 - [ ] Optional, for the intake session: Claude Code has the Slack connector, and Gmail if you want
       meeting notes read.
@@ -156,12 +196,11 @@ bun test                     # every test should pass
 cp shiftboss.config.example.json shiftboss.config.json
 ```
 
-The one field worth setting now is `ownerName` (your name; it appears in prompts ShiftBoss sends). Add
-`herdrWorkspace` if you only want one herdr workspace shown. Everything else has a working default; the
-full list is under [Configuration](#configuration).
+The one field worth setting now is `ownerName` (your name; it appears in prompts ShiftBoss sends). Everything else
+has a working default; the full list is under [Configuration](#configuration).
 
 ```json
-{ "ownerName": "Sam", "herdrWorkspace": "w1" }
+{ "ownerName": "Sam" }
 ```
 
 #### 3. Start it
@@ -216,15 +255,14 @@ in … ago", and **Check now** runs a pass on demand.
 - [ ] Sessions shows every session, the lead in the big card, and either *All clear* or a *Needs
       attention* strip.
 - [ ] Tasks has the work your sessions reported (step 4.3) and the intake filed (step 4.4).
-- [ ] Pressing **Open in herdr** on an item focuses that pane and (on Windows) brings the herdr window to
-      the front.
+- [ ] Pressing **Open in terminal** on an item focuses that pane.
 - [ ] `bun /full/path/to/shiftboss/cli/shiftboss.ts status` prints the same counts.
 
 ## Configuration
 
 `shiftboss.config.json` holds everything specific to you and your team. It is gitignored, so nothing in it
-is committed. Every field is optional; the defaults work for a single person with sessions in any herdr
-workspace.
+is committed. Every field is optional; the defaults work for a single person. `shiftboss config check` checks the
+file key by key, `shiftboss config default` prints every setting with its default.
 
 | Field | Default | What it does |
 |---|---|---|
@@ -239,6 +277,13 @@ workspace.
 | `freezeVar` | `null` | `{ "repo": "owner/repo", "name": "DEPLOY_FREEZE" }`: a GitHub Actions variable shown as the release freeze state. |
 | `transcriptsDir` | `~/.claude/projects` | Where Claude Code writes transcripts. |
 | `herdrBin` | `"herdr"` | Path to herdr, if it is not on `PATH`. |
+| `terminal` | `"auto"` | `"auto"`: ShiftBoss's own terminal for new sessions, herdr's running ones kept. `"builtin"`: the built-in one only. `"herdr"`: herdr only, as in 0.1. `SHIFTBOSS_TERMINAL` overrides. |
+| `terminalRestore` | `true` | After a restart of the computer, bring the terminal's tabs back and resume their Claude Code sessions. |
+| `terminalResume` | `true` | Type `claude --resume` into the tabs that come back (`false`: they come back as plain terminals). |
+| `terminalResumeGapMs` | `100` | Milliseconds between two resumes after a restart. |
+| `tuiPrefix` | `"ctrl+b"` | The key that starts a command in `shiftboss tui` (`"ctrl+\\"` inside tmux). |
+| `tui` | `{}` | The full-screen view's own settings: `keys` (your own bindings), `theme`, and the rest the settings box writes. |
+| `worktreesDir` | `<data>/worktrees` | Where `shiftboss worktree create` puts new git worktrees. |
 | `pollMs` | `2000` | How often the engine refreshes. |
 
 Thresholds, switches and budgets live on the **Settings** screen and are stored in the database:
@@ -335,7 +380,7 @@ Code's own shell, which has no aliases), run `bun link` once in the ShiftBoss fo
 | `SHIFTBOSS_SESSION` | Set in a session's environment: the CLI and MCP tools use it as the session's name ("by …"). |
 | `CHROME_PATH` | A Chrome, Edge or Chromium for the browser checks (`test/e2e.ts`), if none is found by itself. |
 
-One ShiftBoss per person per machine: two would both see the same herdr sessions and could both prompt them.
+One ShiftBoss per person per machine: two would both see the same sessions and could both prompt them.
 
 ### Files ShiftBoss writes
 
@@ -368,7 +413,7 @@ bun scripts/build-server.ts                      # compiles the server into bina
 ```
 
 The installer lands in `desktop/src-tauri/target/release/bundle/nsis/`. Run it, or install silently to
-a folder of your choice with `ShiftBoss_0.1.0_x64-setup.exe /S /D=D:\Apps\ShiftBoss`.
+a folder of your choice with `ShiftBoss_0.2.0_x64-setup.exe /S /D=D:\Apps\ShiftBoss`.
 
 The window's browser data (WebView2) goes in `%LOCALAPPDATA%\dev.shiftboss.app`, about 20 MB.
 
@@ -423,7 +468,7 @@ It cannot see where your task is, so tell it:
 ## Exact usage numbers
 
 Claude Code gives the status line command the real context percentage and your 5-hour and weekly plan
-usage. Without the tap, ShiftBoss reads them from the footer text herdr shows, which is often cut off
+usage. Without the tap, ShiftBoss reads them from the footer text the terminal shows, which is often cut off
 before the weekly figure. With the tap they come straight from Claude Code.
 
 In `~/.claude/settings.json`, put the tap in front of the status line command you already have:
@@ -459,7 +504,7 @@ What it reads, from where it last stopped:
 
 To start it:
 
-1. Open a new herdr tab **in the folder you usually work in** and start Claude Code there: `claude --model sonnet`.
+1. Open a new terminal tab (`shiftboss tui`, then `Ctrl+b c`) **in the folder you usually work in** and start Claude Code there: `claude --model sonnet`.
    Claude already trusts that folder, so it starts straight away; the intake needs nothing from the ShiftBoss folder.
 2. Name it and start its loop (the Connect screen shows this command with your path filled in):
 
@@ -499,7 +544,7 @@ first prompt pointing at [`docs/MONITOR.md`](docs/MONITOR.md). Then:
   what to check, the links, how many checks are left and what the last one found. It checks with
   read-only tools and answers with `monitor_report`: **ok**, **warn** (worth a look), **bad**, or
   **error** (could not check), a one-line summary and details.
-- One check at a time. Nothing is sent while the session is working or waiting on a prompt in herdr.
+- One check at a time. Nothing is sent while the session is working or waiting on a prompt.
   A check with no report after 30 minutes is recorded as an error and the schedule moves on.
 - A **bad** check, or two **errors** in a row, makes the monitor *alerting*: it joins the *Needs
   attention* strip on Sessions. The next good check clears it.
@@ -590,10 +635,10 @@ by default, with **All on** / **All off**:
 - **You are needed**: a new Needs you item (a decision, an approval, a confused thread), a session waiting
   on a permission answer, an overdue promise, a monitor alert.
 - **Sessions**: a session finished its turn, is stuck or looping, is nearly out of context, burns tokens
-  fast or was lost by herdr, an overlap, a replacement that finished, stalled or failed.
+  fast or was lost by the terminal, an overlap, a replacement that finished, stalled or failed.
 - **Work**: a new task or a task moving stage, a promise kept, a PR merged, dev or prod running a new
   version, every monitor check result, an approved action that ran or failed, a Dry run record.
-- **ShiftBoss**: usage past 80% or 95%, herdr not answering or the intake quiet for 15 minutes, a new
+- **ShiftBoss**: usage past 80% or 95%, the terminal not answering or the intake quiet for 15 minutes, a new
   version available or installed.
 
 The switches are stored in ShiftBoss, so every tab follows them (`shiftboss settings set notify.tasks=false --as-owner`
@@ -626,7 +671,7 @@ Setup, about three minutes (Get started step 8, or **Settings → Slack**):
 
 Then tick which alerts go where; the kinds are the same as browser notifications. By default the DM gets what
 needs you and what went wrong (approvals, permission prompts, overdue promises, monitor alerts, stuck or troubled
-sessions, overlaps, replacements, usage limits, herdr or the intake stopping), and the channel gets monitor alerts
+sessions, overlaps, replacements, usage limits, the terminal or the intake stopping), and the channel gets monitor alerts
 and checks and releases. Follow-ups reply in the same thread (the next monitor check, "Cleared" when a need is
 answered or a session recovers). **Quiet hours** hold the DM and send one digest when they end. A burst of more
 than 15 at once becomes one message. What was already there when ShiftBoss started does not post.
@@ -663,7 +708,7 @@ The MCP tools and the CLI call the same API. Sessions should prefer the tools.
 | `onboarding_ask` | `shiftboss setup ask <session…> \| --all` | Ask running sessions to register their work on the board |
 | `onboarding_backfill` | `shiftboss setup backfill <1\|2\|3\|7\|14>` | Send the intake back that many days |
 | `onboarding_done` | `shiftboss setup done` | Mark setup finished |
-| `session_spawn` | `shiftboss session spawn <name> --cwd DIR [--model …] [--prompt …]` | Start Claude Code in herdr (joins the newest tab with room, Settings → Sessions per tab) |
+| `session_spawn` | `shiftboss session spawn <name> --cwd DIR [--model …] [--prompt …]` | Start Claude Code in the terminal (joins the newest tab with room, Settings → Sessions per tab) |
 | `herdr_tidy` | `shiftboss session tidy` | Regroup running sessions into shared tabs and name each tab; nothing restarts |
 | | `shiftboss session spawn-many <file.json>` | Start up to 20 sessions one after another |
 | `session_replace` | `shiftboss session replace <name…>` | Replace sessions through a handoff (see below) |
@@ -730,8 +775,8 @@ Everything goes through `http://127.0.0.1:4400/api`. Every request except a GET 
 Every stored link must be http(s); anything else is a 400. A promise in the snapshot has `link`: its own
 `url`, else its task's source link with `via` set to that task id (worked out when read, never stored).
 | `POST /api/import` | `{tasks: [...]}` | Import tasks, matched on `extId` |
-| `POST /api/sessions/:name/prompt\|focus\|interrupt\|meta` | | Act on a session in herdr |
-| `POST /api/sessions/spawn` | `{name, cwd, model?, prompt?}` | Start Claude Code in herdr (newest tab with room) |
+| `POST /api/sessions/:name/prompt\|focus\|interrupt\|meta` | | Act on a session |
+| `POST /api/sessions/spawn` | `{name, cwd, model?, prompt?}` | Start Claude Code in the terminal (newest tab with room) |
 | `POST /api/herdr/tidy` | `{}` | Regroup sessions into shared tabs (Sessions per tab); nothing restarts |
 | `POST /api/sessions/spawn-many` | `{sessions: [{name, cwd, model?, prompt?}, …]}` | Start up to 20, one after another; every row is checked before any starts |
 | `POST /api/sessions/replace` | `{sessions: [name, …]}` | Start a handoff replacement for each; progress is `replacements` in the snapshot |
@@ -766,8 +811,12 @@ copies, and logs any stage change.
 
 - **Local only.** The server binds to `127.0.0.1`. Every write needs the `X-ShiftBoss: 1` header, which a
   web page on another site cannot send without a preflight that ShiftBoss never allows.
-- **Permission prompts stay yours.** A session waiting on a prompt appears in Needs you; answering it there
-  only brings the herdr pane forward. ShiftBoss never sends a keystroke that approves anything.
+- **Permission prompts stay yours.** A session waiting on a prompt appears in Needs you with the prompt read from
+  its screen. Only you answer it: in the terminal, or with your own click in the dashboard, which types your choice
+  into that very prompt once, and nothing if the prompt changed. A session, the lead, the CLI (`--as-owner`) or
+  MCP can never answer it, and nothing else is typed into a session that waits on a prompt.
+- **Prompts are text.** Control characters are dropped from every prompt ShiftBoss types, and a session can never
+  send another a `!` shell command.
 - **Nothing is posted for you.** Approving a Slack draft asks the session that owns it to post it. The
   daily report is copied, never sent.
 - **Answers can be taken back.** Decisions wait 10 seconds before reaching a session.
@@ -787,30 +836,32 @@ bunx tsc --noEmit -p .
 | Path | What |
 |---|---|
 | `server/index.ts` | Starts everything on 127.0.0.1 |
-| `server/engine.ts` | The poll loop: herdr, transcripts, status line, needs, dispatch, releases, GitHub |
+| `server/engine.ts` | The poll loop: the terminal, transcripts, status line, needs, dispatch, releases, GitHub |
 | `server/transcripts.ts` | Incremental transcript reader |
-| `server/statusline.ts` | Reads the tap files and the herdr footer |
+| `server/statusline.ts` | Reads the tap files and the terminal's footer |
 | `server/analysis.ts` | Health and overlap rules (pure functions) |
 | `server/github.ts` | PR → task links and deployed-version checks |
 | `server/db.ts` | SQLite store and migrations |
 | `server/api.ts` | HTTP API |
-| `server/herdr.ts` | herdr CLI wrapper |
+| `server/terminal/` | The terminal: `driver.ts` (the one door to it), `builtin/` (ShiftBoss's own host, screen and status rules), `herdr.ts` (sessions still in herdr), `tui/` (`shiftboss tui`) |
+| `server/automation.ts`, `server/schema.ts` | Scripting: waits, the event stream, the API's OpenAPI document |
+| `server/move.ts`, `server/hostupdate.ts` | Moving sessions off herdr; moving the terminal to a new version |
 | `web/` | React UI, no build step (Bun bundles it) |
 | `mcp/server.ts` | MCP server |
-| `cli/shiftboss.ts` | CLI |
+| `cli/shiftboss.ts` | CLI (`cli/terminal.ts`, `script.ts`, `layout.ts`, `worktree.ts`, `completion.ts` beside it) |
 | `cli/statusline-tap.cjs` | Status line tap |
 | `docs/INTAKE.md` | The intake session's instructions |
 
 ## Troubleshooting
 
-**The page says herdr is not answering.** Start herdr and check that `herdr agent list` works. Set
-`herdrWorkspace` if your sessions are in one workspace.
+**The page says the terminal is not answering.** Run `shiftboss terminal check`; it tries the built-in terminal in a
+throwaway folder and says which step fails. Sessions still in herdr need herdr running (`herdr agent list`).
 
 **Nothing loads at 127.0.0.1:4400.** ShiftBoss isn't running, or something else has the port. Run
 `bash scripts/run.sh` and read `data/server.log`. Change `port` if needed.
 
 **A session shows as "Claude Code".** Name it with `/rename <name>` inside the session, or
-`herdr agent rename <pane> <name>`. ShiftBoss prefers herdr's name over the terminal title.
+rename its pane (right-click it in `shiftboss tui`). A pane's name wins over the terminal title.
 
 **Weekly usage shows 0%.** Add the [status line tap](#exact-usage-numbers). Sessions started after the
 change report it.
@@ -823,11 +874,11 @@ session's transcript (opened by a session ShiftBoss watches), and that `gh auth 
 checks every 2 minutes.
 
 **A new session from New session sits in Needs you.** Claude asks "trust this folder?" the first time it
-opens a folder. ShiftBoss never answers that for you: press Open in herdr and answer it there.
+opens a folder. ShiftBoss never answers that for you: answer it in the terminal (`shiftboss tui`, or Open in terminal).
 
-**Open in herdr doesn't bring the window forward.** Windows lets only the app you are using hand focus
-away; ShiftBoss works around it, but a full-screen app or a locked screen can still win. The pane is
-focused inside herdr either way.
+**Open in terminal doesn't bring the window forward.** Windows lets only the app you are using hand focus away;
+ShiftBoss works around it, but a full-screen app or a locked screen can still win. `shiftboss tui` shows the pane
+either way.
 
 **Check now says the intake is paused.** Resume it first (Resume and catch up keeps what came in
 meanwhile).

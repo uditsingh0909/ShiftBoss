@@ -13,7 +13,7 @@ person at it once ShiftBoss is running, so they can watch or take over.
 - **Ask before prompting their sessions.** "Bring in current work" sends one prompt to each running
   session. Show them the list first.
 - **Never answer a permission prompt or a "trust this folder?" prompt** in any session, including ones
-  ShiftBoss starts. Tell the person to answer it in herdr.
+  ShiftBoss starts. Tell the person to answer it in the terminal (`shiftboss tui`), or with a click in Needs you.
 - ShiftBoss never posts to Slack or anywhere else. Don't set up anything that does.
 
 ## 1. Get the code
@@ -36,7 +36,7 @@ Read `checks`. Fix or report anything not ok before going on:
 | Check | If it fails |
 |---|---|
 | `bun` | You are running it with bun, so this passes |
-| `herdr` | Ask them to start herdr. ShiftBoss reads sessions from it |
+| `terminal` | Read the line it prints, then run `shiftboss terminal check` and report the step that fails |
 | `claude` | Claude Code is not on `PATH` |
 | `gh (optional)` | Fine to skip. Without it, tasks don't move to PR open, On dev and Live by themselves |
 
@@ -49,7 +49,7 @@ Read `checks`. Fix or report anything not ok before going on:
    - Start at login (Windows).
    - Intake session. Reads Slack and Gmail for them; it needs the Slack connector, plus Gmail for meeting notes.
 3. **Their lead session**: the session that coordinates the others. Offer the names from
-   `herdr agent list` (or "none yet").
+   `shiftboss sessions` (or "none yet").
 4. **How much ShiftBoss may do on its own** (`--mode`). Recommend **Dry run** for the first hours: it only
    records what it would do (start sessions, send briefs, run checks), so they can see it is safe before going live.
    - `dry` Dry run: nothing happens, everything is recorded
@@ -57,7 +57,7 @@ Read `checks`. Fix or report anything not ok before going on:
    - `safe` Safe auto: routine actions (sending a brief, a monitor check) run; risky ones (new sessions, prompting another session) wait
    - `auto` Autopilot: everything runs
    They switch any time in Settings → Mode. Their own clicks in ShiftBoss always run.
-5. **Only if they have several herdr workspaces:** which one to show.
+5. **Only if they run sessions in herdr with several workspaces:** which one to show.
 
 ## 4. Run setup with their answers
 
@@ -70,7 +70,7 @@ Include only the extras they picked. It prints what it did and what is left. The
 
 Start the intake in **the folder this Claude session was started in** (`--intake-cwd`), not the ShiftBoss folder: Claude already
 trusts that folder, so the new tab starts straight away. The intake needs nothing from the ShiftBoss folder. Only if setup
-says it fell back to the ShiftBoss folder will the tab stop at "trust this folder?"; then tell them to answer it in herdr.
+says it fell back to the ShiftBoss folder will the tab stop at "trust this folder?"; then tell them to answer it in the terminal (`shiftboss tui`).
 
 ## 5. Bring in what is already running
 
@@ -81,21 +81,22 @@ sessions started from now on. `shiftboss` below means `bun <shiftboss folder>/cl
 shiftboss setup status                # sessions, their task counts, and who was asked
 ```
 
-1. **Sessions outside herdr.** If they also use Claude Code without herdr (the plain CLI, the TUI or the desktop
-   app), those sessions can move into herdr with their full history:
+1. **Sessions already running.** Sessions in herdr are seen as they are; offer `shiftboss terminal move --all`
+   (each idle one restarts in ShiftBoss's terminal with its history, name and tasks). Sessions outside any terminal
+   (the plain CLI, the TUI or the desktop app) can come in with their full history:
 
    ```bash
-   shiftboss session outside --days 7   # recent Claude sessions not running in herdr
+   shiftboss session outside --days 7   # recent Claude sessions not running in a terminal ShiftBoss sees
    ```
 
    Show them the list and ask which to bring in. Ask them to **close each one's old window first**, so two copies
    don't write the same history (a row marked ACTIVE NOW is probably still open). Then:
 
    ```bash
-   shiftboss session bring-in <session-id> <session-id> …   # each reopens in its own herdr tab, claude --resume
+   shiftboss session bring-in <session-id> <session-id> …   # each reopens in its own tab, claude --resume
    ```
 
-   The Get started screen has the same list with checkboxes. Skip this if they only use herdr.
+   The Get started screen has the same list with checkboxes.
 2. Show them the sessions that `setup ask --all` would pick: not the intake, not asked yet, no tasks on
    the board. Once they agree:
 
@@ -106,7 +107,7 @@ shiftboss setup status                # sessions, their task counts, and who was
    Each session gets one prompt to register its tasks, stages and promises, and is told not to change
    its work. Busy sessions answer after their current step; blocked ones answer once unblocked.
 3. If the intake is running, ask how far back to read (1, 2, 3, 7 or 14 days; 3 is a good default).
-   If the intake tab is waiting on a prompt in herdr, the time is still saved and the intake reads from it once
+   If the intake tab is waiting on a prompt, the time is still saved and the intake reads from it once
    it runs; the command says so:
 
    ```bash
